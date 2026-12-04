@@ -239,7 +239,7 @@ impl TailReplayListener {
         self.commits.load(Ordering::Relaxed)
     }
 
-    fn ended(&self) -> usize {
+    pub(crate) fn ended(&self) -> usize {
         self.ended.load(Ordering::Acquire)
     }
 

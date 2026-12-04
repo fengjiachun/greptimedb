@@ -14,7 +14,7 @@
 
 //! Tests for regions whose WAL options select the object store WAL.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,7 +65,9 @@ use crate::engine::open_test::new_dummy_fetcher;
 use crate::engine::region_hook::{RegionHook, RegionHookRef};
 use crate::engine::tail_replay_test::TailReplayListener;
 use crate::error::Error;
-use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::action::{
+    PendingTail, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList, UptoKind,
+};
 use crate::manifest::storage::{checkpoint_file, delta_file, gen_path, manifest_dir};
 use crate::region::MitoRegionRef;
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
@@ -2988,12 +2990,34 @@ impl TwoNodes {
         tokio::task::JoinHandle<Result<RegionResponse, BoxedError>>,
         EntryId,
     ) {
+        self.roll_back_during_handover_opened(false).await
+    }
+
+    /// As [Self::roll_back_during_handover]; with `open_b_first`, [NODE_B] opens the region
+    /// before the flush, as a migration opens its candidate before it flushes the leader, so it
+    /// holds an older manifest than [NODE_A] when its handover starts.
+    async fn roll_back_during_handover_opened(
+        &self,
+        open_b_first: bool,
+    ) -> (
+        tokio::task::JoinHandle<Result<RegionResponse, BoxedError>>,
+        EntryId,
+    ) {
         let a = &self.engine_a;
         self.put(a, build_rows(0, 3)).await;
+        if open_b_first {
+            self.open_on_b().await;
+        }
         flush_region(a, self.region_id, None).await;
+        if open_b_first {
+            let held = self.manifest(&self.engine_b).await.manifest_version;
+            assert!(held < self.manifest(a).await.manifest_version, "{held}");
+        }
         self.put(a, build_rows(3, 6)).await;
         let last = self.downgrade_a().await;
-        self.open_on_b().await;
+        if !open_b_first {
+            self.open_on_b().await;
+        }
         let handover = self.start_held_handover(last).await;
         self.roll_back_to_a().await;
         self.put(a, build_rows(6, 9)).await;
@@ -3002,17 +3026,59 @@ impl TwoNodes {
         (handover, last)
     }
 
-    /// Makes the next commit of [NODE_A] conflict with the version [NODE_B] committed, waits
-    /// for the reload, grants [NODE_A] a Leader lease and waits until it replays its tail.
-    async fn reload_a_and_lease(&self) {
+    /// Makes the next commit of [NODE_A], a flush, conflict with the version [NODE_B]
+    /// committed, and returns the instance [NODE_A] reloads, a Follower.
+    async fn reload_a(&self) -> MitoRegionRef {
         let a = &self.engine_a;
         let old = self.region(a);
         let flush = RegionRequest::Flush(RegionFlushRequest::default());
         let error = a.handle_request(self.region_id, flush).await.unwrap_err();
         assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
+        assert!(old.is_follower());
+        assert!(old.manifest_ctx.is_reload_pending());
         wait_until(|| is_replaced(a, &old)).await;
-        assert!(self.grant_leader_lease(a));
-        wait_until(|| !self.region(a).version().has_pending_tails()).await;
+        let reloaded = self.region(a);
+        assert!(reloaded.is_follower());
+        reloaded
+    }
+
+    /// Grants [NODE_A] a Leader lease and waits until it has no tail left to replay.
+    async fn lease_a(&self) {
+        assert!(self.grant_leader_lease(&self.engine_a));
+        wait_until(|| !self.region(&self.engine_a).version().has_pending_tails()).await;
+    }
+
+    /// [Self::reload_a], then [Self::lease_a].
+    async fn reload_a_and_lease(&self) {
+        self.reload_a().await;
+        self.lease_a().await;
+    }
+
+    async fn manifest(&self, engine: &MitoEngine) -> Arc<RegionManifest> {
+        self.region(engine).manifest_ctx.manifest().await
+    }
+
+    /// Returns the number of rows of each stored SST of the region that the manifest of
+    /// `engine` does not reference.
+    async fn unreferenced_ssts(&self, engine: &MitoEngine) -> Vec<i64> {
+        let store = self._env.get_object_store().unwrap();
+        let region_dir = region_dir_from_table_dir(&self.table_dir, self.region_id, PathType::Bare);
+        let manifest = self.manifest(engine).await;
+        let mut rows = Vec::new();
+        for entry in store.list(&region_dir).await.unwrap() {
+            let name = entry.name();
+            if name.ends_with(".parquet")
+                && !manifest
+                    .files
+                    .keys()
+                    .any(|id| name.starts_with(&id.to_string()))
+            {
+                let bytes = store.read(entry.path()).await.unwrap().to_bytes();
+                let reader = SerializedFileReader::new(bytes).unwrap();
+                rows.push(reader.metadata().file_metadata().num_rows());
+            }
+        }
+        rows
     }
 
     fn region(&self, engine: &MitoEngine) -> MitoRegionRef {
@@ -3087,105 +3153,226 @@ fn expected_rows(
     rows
 }
 
+/// Returns whether `error` is the refusal of a region that has WAL tails to recover.
+fn is_pending_tails_refusal(error: &BoxedError) -> bool {
+    matches!(
+        error.as_any().downcast_ref::<Error>(),
+        Some(Error::RegionPendingTails { .. })
+    )
+}
+
 /// A migration from [NODE_A] to [NODE_B] whose upgrade outlasts its budget is rolled back while
 /// the handover on [NODE_B] still runs, and [NODE_A] leads again and acknowledges writes. The
-/// handover then commits, as nothing but the stop of the region on [NODE_B] refuses it. The test
-/// records what [NODE_A] sees afterwards and whether every row it acknowledged survives.
+/// handover then commits, as nothing but the stop of the region on [NODE_B] refuses it, and
+/// [NODE_A]'s next commit conflicts, so [NODE_A] reloads and replays the tail of its own entries
+/// up to the reported one. Every row [NODE_A] acknowledged is read once with its newest value.
+///
+/// The test pins the order in which [NODE_B] commits no replay of that tail before it is closed
+/// (its tail replay is held); `test_candidate_replays_tail_before_its_close` covers the other.
+/// With `open_b_first`, [NODE_B] opens the region before [NODE_A]'s flush, as a migration opens
+/// its candidate, and still commits on top of [NODE_A]'s latest version.
+#[rstest]
+#[case::candidate_opened_after_downgrade(false)]
+#[case::candidate_opened_before_flush(true)]
 #[tokio::test]
-async fn test_late_handover_commit_after_rollback() {
+async fn test_late_handover_commit_after_rollback(#[case] open_b_first: bool) {
     let nodes = TwoNodes::new("late-handover-after-rollback").await;
     let (a, b) = (&nodes.engine_a, &nodes.engine_b);
-    let (handover, last) = nodes.roll_back_during_handover().await;
-    let before = nodes.region(a).manifest_ctx.manifest().await;
-    let a_version = nodes.region(a).version_control.current();
-    common_telemetry::info!(
-        "downgrade: last entry {last}, manifest v{}; rolled back: NODE_A last entry {} last sequence {}",
-        before.manifest_version,
-        a_version.last_entry_id,
-        a_version.last_sequence
-    );
-    assert!(a_version.last_entry_id > last);
+    let (handover, last) = nodes.roll_back_during_handover_opened(open_b_first).await;
+    let before = nodes.manifest(a).await;
+    let a_last = nodes.region(a).version_control.current().last_entry_id;
+    assert!(a_last > last);
 
-    // The handover on NODE_B gets past its hand-off.
+    nodes.listener_b.hold_from(1);
     nodes.log_store_b.release_creates();
-    let result = handover.await.unwrap();
-    common_telemetry::info!("handover on NODE_B: {result:?}");
-    result.unwrap();
-    let manifest_b = nodes.region(b).manifest_ctx.manifest().await;
-    common_telemetry::info!(
-        "manifest after handover: v{} flushed entry {} committed sequence {:?} floors {:?} tails {:?}",
-        manifest_b.manifest_version,
-        manifest_b.flushed_entry_id,
-        manifest_b.committed_sequence,
-        manifest_b.handoff_floors,
-        manifest_b.pending_tails
-    );
-    assert_eq!(before.manifest_version + 1, manifest_b.manifest_version);
+    handover.await.unwrap().unwrap();
+
+    // NODE_B commits the next version on top of NODE_A's latest: no rows of its own, a floor of
+    // NODE_B at the reported entry, NODE_A's entries above the flushed one up to it as a tail,
+    // and a committed sequence raised by the gap above the sequences NODE_B knows of, which here
+    // are the flushed ones.
     let region_b = nodes.region(b);
-    common_telemetry::info!(
-        "NODE_B after its handover: writable {} awaits Leader lease {}",
-        region_b.is_writable(),
-        region_b.manifest_ctx.awaits_leader_lease()
+    assert!(region_b.is_writable());
+    assert!(region_b.manifest_ctx.awaits_leader_lease());
+    let handed_over = nodes.manifest(b).await;
+    assert_eq!(before.manifest_version + 1, handed_over.manifest_version);
+    assert_eq!(before.flushed_entry_id, handed_over.flushed_entry_id);
+    assert_eq!(before.files.len(), handed_over.files.len());
+    assert_eq!(
+        Some((1 << 40) + before.flushed_sequence),
+        handed_over.committed_sequence
     );
+    assert_eq!(BTreeMap::from([(NODE_B, last)]), handed_over.handoff_floors);
+    let tails = vec![PendingTail {
+        node_id: NODE_A,
+        after: before.flushed_entry_id,
+        upto: last,
+        upto_kind: UptoKind::Reported,
+    }];
+    assert_eq!(tails, handed_over.pending_tails);
     // The next heartbeat of NODE_B closes the region it does not own.
     nodes.close(b).await;
 
-    // NODE_A's next commit conflicts.
-    let old = nodes.region(a);
-    let flush = RegionRequest::Flush(RegionFlushRequest::default());
-    let flushed = a.handle_request(nodes.region_id, flush).await;
-    common_telemetry::info!("flush on NODE_A: {flushed:?}");
-    assert!(old.is_follower());
-    let error = flushed.unwrap_err();
-    assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
-    assert!(old.manifest_ctx.is_reload_pending());
-    wait_until(|| is_replaced(a, &old)).await;
-    let reloaded = nodes.region(a);
-    common_telemetry::info!(
-        "reloaded NODE_A: follower {} last entry {} last sequence {} committed sequence {} tails {:?}",
-        reloaded.is_follower(),
-        reloaded.version_control.current().last_entry_id,
-        reloaded.version_control.current().last_sequence,
-        reloaded.version_control.committed_sequence(),
-        reloaded.version().pending_tails,
+    // NODE_A's next commit conflicts; it reloads from that version and replays its WAL above
+    // the reported entry: rows [6, 9) and the updates of keys 0 and 3.
+    let reloaded = nodes.reload_a().await;
+    assert_eq!(a_last, reloaded.version_control.current().last_entry_id);
+    assert_eq!(5, reloaded.version().memtables.num_rows());
+    assert_eq!(tails, reloaded.version().pending_tails);
+    assert_eq!(
+        handed_over.manifest_version,
+        nodes.manifest(a).await.manifest_version
     );
-    // Reads wait for the tail of NODE_A's entries up to the reported one.
+    // The failed flush keeps its SST, as a conflict may have persisted the edit: 7 rows, keys 0
+    // and 3 to 8, all of them in NODE_A's WAL.
+    assert_eq!(vec![7], nodes.unreferenced_ssts(a).await);
     let refused = a
         .scan_to_stream(nodes.region_id, ScanRequest::default())
         .await
         .map(|_| ())
         .unwrap_err();
-    common_telemetry::info!("scan of reloaded NODE_A as Follower: {refused:?}");
-    // NODE_A's WAL still holds the entries of its tail.
-    let stored = stored_entry_ids(&nodes.log_store_a, nodes.region_id).await;
-    common_telemetry::info!("NODE_A's WAL before its tail replay: {stored:?}");
-    assert!(stored.contains(&last));
-
-    // A Leader lease makes NODE_A writable again; it replays its own tail in the background.
-    assert!(nodes.grant_leader_lease(a));
-    wait_until(|| !nodes.region(a).version().has_pending_tails()).await;
-    let manifest_a = nodes.region(a).manifest_ctx.manifest().await;
-    common_telemetry::info!(
-        "manifest after NODE_A's tail replay: v{} flushed entry {} tails {:?}; NODE_A's WAL {:?}",
-        manifest_a.manifest_version,
-        manifest_a.flushed_entry_id,
-        manifest_a.pending_tails,
-        stored_entry_ids(&nodes.log_store_a, nodes.region_id).await
+    assert!(is_pending_tails_refusal(&refused), "{refused:?}");
+    assert!(
+        stored_entry_ids(&nodes.log_store_a, nodes.region_id)
+            .await
+            .contains(&last)
     );
-    let scanned = nodes.scan(a).await;
-    common_telemetry::info!("scan of NODE_A after its lease: {scanned:?}");
-    assert_eq!(expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]), scanned);
+
+    // A Leader lease makes NODE_A writable; it replays its tail and commits the next version,
+    // which releases the tail's entries from its WAL.
+    nodes.lease_a().await;
+    let replayed = nodes.manifest(a).await;
+    assert_eq!(handed_over.manifest_version + 1, replayed.manifest_version);
+    assert_eq!(last, replayed.flushed_entry_id);
+    assert!(replayed.pending_tails.is_empty());
+    assert!(
+        !stored_entry_ids(&nodes.log_store_a, nodes.region_id)
+            .await
+            .contains(&last)
+    );
+    assert_eq!(
+        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
+        nodes.scan(a).await
+    );
 
     // New writes and updates of existing keys win over every earlier row.
     nodes.put(a, build_rows(9, 10)).await;
     nodes.put(a, build_rows_for_key("6", 6, 7, 66)).await;
     nodes.put(a, build_rows_for_key("3", 3, 4, 333)).await;
     nodes.put(a, build_rows_for_key("1", 1, 2, 11)).await;
-    let scanned = nodes.scan(a).await;
-    common_telemetry::info!("scan of NODE_A after new writes: {scanned:?}");
     assert_eq!(
         expected_rows(0, 10, &[(0, 100.0), (1, 11.0), (3, 333.0), (6, 66.0)]),
-        scanned
+        nodes.scan(a).await
+    );
+}
+
+/// As [test_late_handover_commit_after_rollback], but [NODE_B], writable and awaiting its Leader
+/// lease, replays [NODE_A]'s tail and commits it before it is closed. [NODE_A]'s next commit
+/// conflicts, and it reloads with no tail: the rows at or below the reported entry are in the
+/// SSTs [NODE_B] wrote, and [NODE_A] replays only its own entries above it.
+#[tokio::test]
+async fn test_candidate_replays_tail_before_its_close() {
+    let nodes = TwoNodes::new("candidate-replays-tail-first").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    let (handover, last) = nodes.roll_back_during_handover().await;
+    let before = nodes.manifest(a).await;
+    let a_last = nodes.region(a).version_control.current().last_entry_id;
+    nodes.log_store_b.release_creates();
+    handover.await.unwrap().unwrap();
+    wait_until(|| !nodes.region(b).version().has_pending_tails()).await;
+    let replayed = nodes.manifest(b).await;
+    assert_eq!(before.manifest_version + 2, replayed.manifest_version);
+    assert_eq!(last, replayed.flushed_entry_id);
+    assert!(replayed.pending_tails.is_empty());
+    assert_eq!(before.files.len() + 1, replayed.files.len());
+    nodes.close(b).await;
+
+    let reloaded = nodes.reload_a().await;
+    assert!(reloaded.version().pending_tails.is_empty());
+    assert_eq!(a_last, reloaded.version_control.current().last_entry_id);
+    assert_eq!(5, reloaded.version().memtables.num_rows());
+    // The Follower reads every acknowledged row: no tail is left to recover.
+    let expected = expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]);
+    assert_eq!(expected, nodes.scan(a).await);
+    nodes.lease_a().await;
+    assert_eq!(expected, nodes.scan(a).await);
+    assert_eq!(
+        replayed.manifest_version,
+        nodes.manifest(a).await.manifest_version
+    );
+    // Only the SST of NODE_A's failed flush is unreferenced.
+    assert_eq!(vec![7], nodes.unreferenced_ssts(a).await);
+    nodes.put(a, build_rows_for_key("3", 3, 4, 333)).await;
+    assert_eq!(
+        expected_rows(0, 9, &[(0, 100.0), (3, 333.0)]),
+        nodes.scan(a).await
+    );
+}
+
+/// As [test_late_handover_commit_after_rollback], but [NODE_B] is not closed, and both nodes
+/// replay [NODE_A]'s tail: [NODE_B]'s replay is held before its commit while [NODE_A] reloads,
+/// replays the tail and commits it. The test records what [NODE_B]'s commit then does.
+#[tokio::test]
+async fn test_rolled_back_leader_and_candidate_both_replay_tail() {
+    let nodes = TwoNodes::new("both-replay-tail").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    let (handover, _) = nodes.roll_back_during_handover().await;
+    nodes.listener_b.hold_from(1);
+    nodes.log_store_b.release_creates();
+    handover.await.unwrap().unwrap();
+    // NODE_B's replay has written its SST and waits to commit it.
+    wait_until(|| nodes.listener_b.commits() >= 1).await;
+    let handed_over = nodes.manifest(b).await.manifest_version;
+
+    nodes.reload_a_and_lease().await;
+    assert_eq!(handed_over + 1, nodes.manifest(a).await.manifest_version);
+    nodes.listener_b.hold_from(0);
+    wait_until(|| nodes.listener_b.ended() >= 1).await;
+
+    // NODE_B's commit lost: nothing it replayed is in the manifest, it is no longer writable,
+    // and its replayed SST (keys 3 to 5) is left unreferenced, with the SST of NODE_A's failed
+    // flush.
+    assert_eq!(0, nodes.listener_b.commit_ends());
+    assert!(!nodes.region(b).is_writable());
+    assert_eq!(handed_over + 1, nodes.manifest(a).await.manifest_version);
+    let mut unreferenced = nodes.unreferenced_ssts(a).await;
+    unreferenced.sort_unstable();
+    assert_eq!(vec![3, 7], unreferenced);
+    assert_eq!(
+        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
+        nodes.scan(a).await
+    );
+}
+
+/// As [test_late_handover_commit_after_rollback], with a commit by [NODE_A] after the rollback
+/// before the handover takes the manifest lock: the handover's commit fails, and the region on
+/// [NODE_B] stays a Follower at the manifest it read, which no reload awaits.
+#[tokio::test]
+async fn test_late_handover_after_commit_of_rolled_back_leader() {
+    let nodes = TwoNodes::new("late-handover-after-leader-commit").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    let (handover, _) = nodes.roll_back_during_handover().await;
+    let read_by_b = nodes.manifest(b).await.manifest_version;
+    let region = nodes.region(a);
+    flush_region(a, nodes.region_id, None).await;
+    let version = next_manifest_version(&region).await;
+    assert_eq!(read_by_b + 2, version);
+
+    nodes.log_store_b.release_creates();
+    let error = handover.await.unwrap().unwrap_err();
+    assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
+    let region_b = nodes.region(b);
+    assert!(region_b.is_follower());
+    assert!(!region_b.manifest_ctx.is_reload_pending());
+    assert_eq!(read_by_b, nodes.manifest(b).await.manifest_version);
+
+    // NODE_A is undisturbed: same instance, writable, at the version it committed.
+    assert!(Arc::ptr_eq(&region, &nodes.region(a)));
+    assert!(region.is_writable());
+    assert_eq!(version, next_manifest_version(&region).await);
+    assert_eq!(
+        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
+        nodes.scan(a).await
     );
 }
 
@@ -3201,9 +3388,7 @@ async fn test_close_before_late_handover_commit() {
 
     nodes.close(b).await;
     nodes.log_store_b.release_creates();
-    let result = handover.await.unwrap();
-    common_telemetry::info!("handover on NODE_B after the close: {result:?}");
-    let error = result.unwrap_err();
+    let error = handover.await.unwrap().unwrap_err();
     assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
     assert!(b.get_region(nodes.region_id).is_none());
 
@@ -3219,58 +3404,23 @@ async fn test_close_before_late_handover_commit() {
     );
 }
 
-/// As [test_late_handover_commit_after_rollback], but [NODE_A] commits a version after the
-/// rollback before the handover takes the manifest lock: the handover's commit fails, and the
-/// region on [NODE_B] stays a Follower that no reload awaits.
-#[tokio::test]
-async fn test_late_handover_after_commit_of_rolled_back_leader() {
-    let nodes = TwoNodes::new("late-handover-after-leader-commit").await;
-    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
-    let (handover, _) = nodes.roll_back_during_handover().await;
-    let region = nodes.region(a);
-    flush_region(a, nodes.region_id, None).await;
-    let version = next_manifest_version(&region).await;
-
-    nodes.log_store_b.release_creates();
-    let result = handover.await.unwrap();
-    common_telemetry::info!("handover on NODE_B after NODE_A's commit: {result:?}");
-    let error = result.unwrap_err();
-    assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
-    let region_b = nodes.region(b);
-    common_telemetry::info!(
-        "NODE_B after the failed handover: follower {} writable {} reload pending {} manifest v{}",
-        region_b.is_follower(),
-        region_b.is_writable(),
-        region_b.manifest_ctx.is_reload_pending(),
-        region_b.manifest_ctx.manifest().await.manifest_version
-    );
-    assert!(region_b.is_follower());
-    assert!(!region_b.manifest_ctx.is_reload_pending());
-
-    // NODE_A is undisturbed: same instance, writable, at the version it committed.
-    assert!(Arc::ptr_eq(&region, &nodes.region(a)));
-    assert!(region.is_writable());
-    assert_eq!(version, next_manifest_version(&region).await);
-    assert_eq!(
-        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
-        nodes.scan(a).await
-    );
-}
-
 /// After the late handover commit [NODE_B] is writable while it awaits its Leader lease. This
 /// test writes to it directly; in a cluster the route never points to [NODE_B] in this sequence,
-/// so a client must write there anyway, which the test does not model. It records whether the
-/// writes are acknowledged, and whether they survive the default close of [NODE_B], on
-/// [NODE_A] after its reload and in a later open of the region on [NODE_B].
+/// so a client must write there anyway, which the test does not model. The write is
+/// acknowledged, the default close of [NODE_B] commits nothing, and [NODE_A] does not have the
+/// row after its reload. A later open of the region on [NODE_B] that replays its WAL, which no
+/// migration step does, replays the row.
 #[tokio::test]
 async fn test_writes_to_late_handover_candidate() {
     let nodes = TwoNodes::new("writes-to-late-handover-candidate").await;
     let (a, b) = (&nodes.engine_a, &nodes.engine_b);
     let (handover, _) = nodes.roll_back_during_handover().await;
+    nodes.listener_b.hold_from(1);
     nodes.log_store_b.release_creates();
     handover.await.unwrap().unwrap();
     let region_b = nodes.region(b);
     assert!(region_b.is_writable());
+    let handed_over = nodes.manifest(b).await.manifest_version;
 
     let put = RegionRequest::Put(RegionPutRequest {
         skip_wal: false,
@@ -3281,39 +3431,45 @@ async fn test_writes_to_late_handover_candidate() {
         hint: None,
         partition_expr_version: None,
     });
-    let written = b.handle_request(nodes.region_id, put).await;
-    common_telemetry::info!("write to NODE_B: {written:?}");
-    assert_eq!(1, written.unwrap().affected_rows);
+    let written = b.handle_request(nodes.region_id, put).await.unwrap();
+    assert_eq!(1, written.affected_rows);
     nodes.close(b).await;
 
-    nodes.reload_a_and_lease().await;
-    let scanned_a = nodes.scan(a).await;
-    common_telemetry::info!("scan of NODE_A after its reload: {scanned_a:?}");
-    assert_eq!(expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]), scanned_a);
+    // The close committed no flush: NODE_A reloads at the version of the handover.
+    nodes.reload_a().await;
+    assert_eq!(handed_over, nodes.manifest(a).await.manifest_version);
+    nodes.lease_a().await;
+    assert_eq!(
+        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
+        nodes.scan(a).await
+    );
 
-    let reopened = b
-        .handle_request(
-            nodes.region_id,
-            RegionRequest::Open(RegionOpenRequest {
-                engine: String::new(),
-                table_dir: nodes.table_dir.clone(),
-                options: cluster_wal_options(),
-                skip_wal_replay: false,
-                path_type: PathType::Bare,
-                checkpoint: None,
-                requirements: Default::default(),
-            }),
-        )
-        .await;
-    common_telemetry::info!("open on NODE_B: {reopened:?}");
-    reopened.unwrap();
-    let rows_b = nodes.region(b).version().memtables.num_rows();
-    common_telemetry::info!("rows NODE_B's open replayed into its memtable: {rows_b}");
+    let request = RegionRequest::Open(RegionOpenRequest {
+        engine: String::new(),
+        table_dir: nodes.table_dir.clone(),
+        options: cluster_wal_options(),
+        skip_wal_replay: false,
+        path_type: PathType::Bare,
+        checkpoint: None,
+        requirements: Default::default(),
+    });
+    b.handle_request(nodes.region_id, request).await.unwrap();
+    assert_eq!(1, nodes.region(b).version().memtables.num_rows());
+    let scanned = nodes.scan(b).await;
+    assert!(
+        scanned.contains(&(
+            "20".to_string(),
+            "20.0".to_string(),
+            "1970-01-01T00:00:20".to_string()
+        )),
+        "{scanned:?}"
+    );
 }
 
-/// After the rollback [NODE_A] acknowledges rows `[10, 12)` written without the WAL. The late
-/// handover commits, [NODE_A]'s next flush writes an SST of its memtable, the commit conflicts
-/// and [NODE_A] reloads from the manifest and its WAL. The acknowledged rows are lost: the only
+/// After the rollback [NODE_A] acknowledges rows `[10, 12)` written without the WAL, and reads
+/// them. The late handover commits; [NODE_A] still reads them and acknowledges row 12 through
+/// the WAL. Its next flush writes an SST of its memtable, the commit conflicts and [NODE_A]
+/// reloads from the manifest and its WAL. The rows written without the WAL are lost: the only
 /// copy left is the SST of the failed flush, which the manifest does not reference, as a
 /// conflict may have persisted the edit and its SSTs are kept.
 #[tokio::test]
@@ -3333,37 +3489,27 @@ async fn test_skip_wal_rows_after_late_handover_commit() {
     let written = a.handle_request(nodes.region_id, put).await.unwrap();
     assert_eq!(2, written.affected_rows);
     assert!(a.has_skip_wal_writes(nodes.region_id));
+    let mut acknowledged = expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]);
+    acknowledged.extend(expected_rows(10, 12, &[]));
+    acknowledged.sort();
+    assert_eq!(acknowledged, nodes.scan(a).await);
     // NODE_B commits no tail replay before its close.
     nodes.listener_b.hold_from(1);
     nodes.log_store_b.release_creates();
     handover.await.unwrap().unwrap();
     nodes.close(b).await;
+    // NODE_A does not know of the commit yet: it reads the rows and acknowledges more.
+    assert_eq!(acknowledged, nodes.scan(a).await);
+    nodes.put(a, build_rows(12, 13)).await;
 
     nodes.reload_a_and_lease().await;
 
     // The rows written without the WAL are gone; every other acknowledged row is read.
-    assert_eq!(
-        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
-        nodes.scan(a).await
-    );
-    // One stored SST is not in the manifest: the failed flush's, holding the 9 rows its
-    // memtable had (keys 0, 3 to 8, 10 and 11).
-    let store = nodes._env.get_object_store().unwrap();
-    let region_dir = region_dir_from_table_dir(&nodes.table_dir, nodes.region_id, PathType::Bare);
-    let manifest = nodes.region(a).manifest_ctx.manifest().await;
-    let mut orphans = Vec::new();
-    for entry in store.list(&region_dir).await.unwrap() {
-        let name = entry.name();
-        if name.ends_with(".parquet")
-            && !manifest
-                .files
-                .keys()
-                .any(|id| name.starts_with(&id.to_string()))
-        {
-            let bytes = store.read(entry.path()).await.unwrap().to_bytes();
-            let reader = SerializedFileReader::new(bytes).unwrap();
-            orphans.push(reader.metadata().file_metadata().num_rows());
-        }
-    }
-    assert_eq!(vec![9], orphans);
+    let mut expected = expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]);
+    expected.extend(expected_rows(12, 13, &[]));
+    expected.sort();
+    assert_eq!(expected, nodes.scan(a).await);
+    // One stored SST is not in the manifest: the failed flush's, holding the 10 rows its
+    // memtable had (keys 0, 3 to 8 and 10 to 12).
+    assert_eq!(vec![10], nodes.unreferenced_ssts(a).await);
 }
