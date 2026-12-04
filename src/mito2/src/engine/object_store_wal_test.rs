@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use api::region::RegionResponse;
 use api::v1::region::{StrictWindow, compact_request};
 use api::v1::{ColumnSchema, Rows};
 use async_trait::async_trait;
@@ -44,7 +45,7 @@ use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::region_engine::{
     RegionEngine, RegionManifestInfo, RegionRole, SetRegionRoleStateResponse,
-    SettableRegionRoleState, SyncRegionFromResponse,
+    SetRegionRoleStateSuccess, SettableRegionRoleState, SyncRegionFromResponse,
 };
 use store_api::region_request::{
     EnterStagingRequest, PathType, RegionCatchupRequest, RegionCleanUpRequest, RegionCloseRequest,
@@ -69,8 +70,9 @@ use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::file::FileMeta;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, encode_delta, flush_region,
-    nop_action, publish_delta, put_rows, reopen_region, rows_schema, set_skip_wal_request,
+    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key,
+    encode_delta, flush_region, nop_action, publish_delta, put_rows, reopen_region, rows_schema,
+    set_skip_wal_request,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -2789,4 +2791,515 @@ async fn test_abandoned_follower_change_stops_waiting() {
 
     wait_until(|| Arc::strong_count(&log_store) <= references).await;
     assert_eq!(Some(RegionRole::Follower), engine.role(region_id));
+}
+
+/// The datanode the region leads on in the tests of a late handover.
+const NODE_A: u64 = 0;
+/// The datanode a migration moves the region to in the tests of a late handover.
+const NODE_B: u64 = 1;
+
+/// WAL options with the cluster's WAL prefix, which every datanode resolves to its own WAL.
+fn cluster_wal_options() -> HashMap<String, String> {
+    let options = WalOptions::ObjectStore(ObjectStoreWalOptions::new(wal_config().prefix));
+    HashMap::from([(
+        WAL_OPTIONS_KEY.to_string(),
+        serde_json::to_string(&options).unwrap(),
+    )])
+}
+
+/// Two datanodes with write leases that share the data storage and the WAL storage of a region
+/// that leads on [NODE_A].
+struct TwoNodes {
+    _env: TestEnv,
+    log_store_a: Arc<ObjectStoreLogStore>,
+    log_store_b: Arc<ObjectStoreLogStore>,
+    engine_a: MitoEngine,
+    engine_b: MitoEngine,
+    region_id: RegionId,
+    table_dir: String,
+    schema: Vec<ColumnSchema>,
+}
+
+impl TwoNodes {
+    async fn new(prefix: &str) -> Self {
+        let mut env = TestEnv::with_prefix(prefix).await;
+        let wal_store = ObjectStore::new(Memory::default()).unwrap();
+        let mut engines = Vec::new();
+        let mut log_stores = Vec::new();
+        for node_id in [NODE_A, NODE_B] {
+            let log_store = ObjectStoreLogStore::try_new(
+                wal_store.clone(),
+                &wal_config(),
+                node_id,
+                FIXED_DIRECTORY_GENERATION,
+            )
+            .await
+            .unwrap();
+            let engine = env
+                .create_engine_of_node(node_id, MitoConfig::default(), log_store.clone())
+                .await;
+            engine.require_write_lease();
+            engine.freeze_lease_clock(Instant::now());
+            engine.renew_node_lease(Instant::now() + Duration::from_secs(60));
+            engines.push(engine);
+            log_stores.push(log_store);
+        }
+        let engine_b = engines.pop().unwrap();
+        let engine_a = engines.pop().unwrap();
+        let log_store_b = log_stores.pop().unwrap();
+        let log_store_a = log_stores.pop().unwrap();
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new()
+            .insert_option(WAL_OPTIONS_KEY, &cluster_wal_options()[WAL_OPTIONS_KEY])
+            .build();
+        let table_dir = request.table_dir.clone();
+        let schema = rows_schema(&request);
+        engine_a
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        let nodes = Self {
+            _env: env,
+            log_store_a,
+            log_store_b,
+            engine_a,
+            engine_b,
+            region_id,
+            table_dir,
+            schema,
+        };
+        assert!(nodes.grant_leader_lease(&nodes.engine_a));
+        nodes
+    }
+
+    /// Grants `engine` a Leader lease of the region, as a heartbeat response does, and returns
+    /// whether it promoted the region.
+    fn grant_leader_lease(&self, engine: &MitoEngine) -> bool {
+        engine
+            .set_region_role_with_lease(
+                self.region_id,
+                RegionRole::Leader,
+                Instant::now(),
+                Instant::now() + Duration::from_secs(60),
+                None,
+            )
+            .unwrap()
+    }
+
+    /// Downgrades the region on [NODE_A] as a migration's downgrade instruction does and returns
+    /// the last entry id the downgrade reports.
+    async fn downgrade_a(&self) -> EntryId {
+        let engine = &self.engine_a;
+        engine
+            .set_region_role_state_gracefully(
+                self.region_id,
+                SettableRegionRoleState::DowngradingLeader,
+            )
+            .await
+            .unwrap();
+        let flush = RegionRequest::Flush(RegionFlushRequest {
+            reason: Some(RegionFlushReason::Downgrading),
+            ..Default::default()
+        });
+        engine.handle_request(self.region_id, flush).await.unwrap();
+        let response = engine
+            .set_region_role_state_gracefully(self.region_id, SettableRegionRoleState::Follower)
+            .await
+            .unwrap();
+        let SetRegionRoleStateResponse::Success(SetRegionRoleStateSuccess::Mito { last_entry_id }) =
+            response
+        else {
+            panic!("unexpected downgrade response {response:?}");
+        };
+        last_entry_id
+    }
+
+    /// Makes [NODE_A] the leader again after a rollback of the migration: the Leader lease of
+    /// the next heartbeat, then the graceful promotion the datanode makes after it.
+    async fn roll_back_to_a(&self) {
+        assert!(self.grant_leader_lease(&self.engine_a));
+        self.engine_a
+            .set_region_role_state_gracefully(self.region_id, SettableRegionRoleState::Leader)
+            .await
+            .unwrap();
+        assert!(self.region(&self.engine_a).is_writable());
+    }
+
+    /// Opens the region on [NODE_B] as a migration's candidate.
+    async fn open_on_b(&self) {
+        let request = RegionRequest::Open(RegionOpenRequest {
+            engine: String::new(),
+            table_dir: self.table_dir.clone(),
+            options: cluster_wal_options(),
+            skip_wal_replay: true,
+            path_type: PathType::Bare,
+            checkpoint: None,
+            requirements: Default::default(),
+        });
+        self.engine_b
+            .handle_request(self.region_id, request)
+            .await
+            .unwrap();
+    }
+
+    /// Starts the handover of the upgrade instruction on [NODE_B], with `entry_id` reported by
+    /// [NODE_A], and holds it at its hand-off, before it takes the manifest lock.
+    async fn start_held_handover(
+        &self,
+        entry_id: EntryId,
+    ) -> tokio::task::JoinHandle<Result<RegionResponse, BoxedError>> {
+        self.log_store_b.hold_creates();
+        let engine = self.engine_b.clone();
+        let region_id = self.region_id;
+        let request = RegionRequest::Catchup(RegionCatchupRequest {
+            set_writable: true,
+            entry_id: Some(entry_id),
+            source_node_id: Some(NODE_A),
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
+            ..Default::default()
+        });
+        let handover = tokio::spawn(async move { engine.handle_request(region_id, request).await });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.log_store_b.wait_for_parked_creates(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!handover.is_finished());
+        handover
+    }
+
+    /// Writes rows `[0, 3)` and flushes them and rows `[3, 6)` that stay in the WAL of
+    /// [NODE_A], downgrades [NODE_A], opens the region on [NODE_B] and starts its handover held
+    /// at its hand-off, then rolls the migration back: [NODE_A] leads again and acknowledges
+    /// rows `[6, 9)` and updates of key 0 (flushed) to 100 and of key 3 (only in the WAL) to 33.
+    /// Returns the held handover and the entry id the downgrade reported.
+    async fn roll_back_during_handover(
+        &self,
+    ) -> (
+        tokio::task::JoinHandle<Result<RegionResponse, BoxedError>>,
+        EntryId,
+    ) {
+        let a = &self.engine_a;
+        self.put(a, build_rows(0, 3)).await;
+        flush_region(a, self.region_id, None).await;
+        self.put(a, build_rows(3, 6)).await;
+        let last = self.downgrade_a().await;
+        self.open_on_b().await;
+        let handover = self.start_held_handover(last).await;
+        self.roll_back_to_a().await;
+        self.put(a, build_rows(6, 9)).await;
+        self.put(a, build_rows_for_key("0", 0, 1, 100)).await;
+        self.put(a, build_rows_for_key("3", 3, 4, 33)).await;
+        (handover, last)
+    }
+
+    /// Makes the next commit of [NODE_A] conflict with the version [NODE_B] committed, waits
+    /// for the reload, grants [NODE_A] a Leader lease and waits until it replays its tail.
+    async fn reload_a_and_lease(&self) {
+        let a = &self.engine_a;
+        let old = self.region(a);
+        let flush = RegionRequest::Flush(RegionFlushRequest::default());
+        let error = a.handle_request(self.region_id, flush).await.unwrap_err();
+        assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
+        wait_until(|| is_replaced(a, &old)).await;
+        assert!(self.grant_leader_lease(a));
+        wait_until(|| !self.region(a).version().has_pending_tails()).await;
+    }
+
+    fn region(&self, engine: &MitoEngine) -> MitoRegionRef {
+        engine.get_region(self.region_id).unwrap()
+    }
+
+    async fn put(&self, engine: &MitoEngine, rows: Vec<api::v1::Row>) {
+        let rows = Rows {
+            schema: self.schema.clone(),
+            rows,
+        };
+        put_rows(engine, self.region_id, rows).await;
+    }
+
+    async fn close(&self, engine: &MitoEngine) {
+        close_region(engine, self.region_id).await;
+    }
+
+    /// Returns the rows a scan of the region on `engine` reads, as `(tag, value, ts)` sorted by
+    /// tag and ts.
+    async fn scan(&self, engine: &MitoEngine) -> Vec<(String, String, String)> {
+        let stream = engine
+            .scan_to_stream(self.region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let mut rows = batches
+            .pretty_print()
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("| ") && !line.contains("tag_0"))
+            .map(|line| {
+                let cells = line
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|cell| !cell.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                (cells[0].clone(), cells[1].clone(), cells[2].clone())
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    }
+}
+
+/// Returns the rows of keys `[start, end)` as [build_rows] writes them, in the form
+/// [TwoNodes::scan] reads them, with the value `overrides` gives a key instead.
+fn expected_rows(
+    start: usize,
+    end: usize,
+    overrides: &[(usize, f64)],
+) -> Vec<(String, String, String)> {
+    let mut rows = (start..end)
+        .map(|i| {
+            let value = overrides
+                .iter()
+                .find(|(key, _)| *key == i)
+                .map_or(i as f64, |(_, value)| *value);
+            (
+                i.to_string(),
+                format!("{value:.1}"),
+                common_time::Timestamp::new_millisecond(i as i64 * 1000)
+                    .to_chrono_datetime()
+                    .unwrap()
+                    .format("%Y-%m-%dT%H:%M:%S")
+                    .to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+/// A migration from [NODE_A] to [NODE_B] whose upgrade outlasts its budget is rolled back while
+/// the handover on [NODE_B] still runs, and [NODE_A] leads again and acknowledges writes. The
+/// handover then commits, as nothing but the stop of the region on [NODE_B] refuses it. The test
+/// records what [NODE_A] sees afterwards and whether every row it acknowledged survives.
+#[tokio::test]
+async fn test_late_handover_commit_after_rollback() {
+    let nodes = TwoNodes::new("late-handover-after-rollback").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    let (handover, last) = nodes.roll_back_during_handover().await;
+    let before = nodes.region(a).manifest_ctx.manifest().await;
+    let a_version = nodes.region(a).version_control.current();
+    common_telemetry::info!(
+        "downgrade: last entry {last}, manifest v{}; rolled back: NODE_A last entry {} last sequence {}",
+        before.manifest_version,
+        a_version.last_entry_id,
+        a_version.last_sequence
+    );
+    assert!(a_version.last_entry_id > last);
+
+    // The handover on NODE_B gets past its hand-off.
+    nodes.log_store_b.release_creates();
+    let result = handover.await.unwrap();
+    common_telemetry::info!("handover on NODE_B: {result:?}");
+    result.unwrap();
+    let manifest_b = nodes.region(b).manifest_ctx.manifest().await;
+    common_telemetry::info!(
+        "manifest after handover: v{} flushed entry {} committed sequence {:?} floors {:?} tails {:?}",
+        manifest_b.manifest_version,
+        manifest_b.flushed_entry_id,
+        manifest_b.committed_sequence,
+        manifest_b.handoff_floors,
+        manifest_b.pending_tails
+    );
+    assert_eq!(before.manifest_version + 1, manifest_b.manifest_version);
+    let region_b = nodes.region(b);
+    common_telemetry::info!(
+        "NODE_B after its handover: writable {} awaits Leader lease {}",
+        region_b.is_writable(),
+        region_b.manifest_ctx.awaits_leader_lease()
+    );
+    // The next heartbeat of NODE_B closes the region it does not own.
+    nodes.close(b).await;
+
+    // NODE_A's next commit conflicts.
+    let old = nodes.region(a);
+    let flush = RegionRequest::Flush(RegionFlushRequest::default());
+    let flushed = a.handle_request(nodes.region_id, flush).await;
+    common_telemetry::info!("flush on NODE_A: {flushed:?}");
+    assert!(old.is_follower());
+    let error = flushed.unwrap_err();
+    assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
+    assert!(old.manifest_ctx.is_reload_pending());
+    wait_until(|| is_replaced(a, &old)).await;
+    let reloaded = nodes.region(a);
+    common_telemetry::info!(
+        "reloaded NODE_A: follower {} last entry {} last sequence {} committed sequence {} tails {:?}",
+        reloaded.is_follower(),
+        reloaded.version_control.current().last_entry_id,
+        reloaded.version_control.current().last_sequence,
+        reloaded.version_control.committed_sequence(),
+        reloaded.version().pending_tails,
+    );
+    // Reads wait for the tail of NODE_A's entries up to the reported one.
+    let refused = a
+        .scan_to_stream(nodes.region_id, ScanRequest::default())
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    common_telemetry::info!("scan of reloaded NODE_A as Follower: {refused:?}");
+    // NODE_A's WAL still holds the entries of its tail.
+    let stored = stored_entry_ids(&nodes.log_store_a, nodes.region_id).await;
+    common_telemetry::info!("NODE_A's WAL before its tail replay: {stored:?}");
+    assert!(stored.contains(&last));
+
+    // A Leader lease makes NODE_A writable again; it replays its own tail in the background.
+    assert!(nodes.grant_leader_lease(a));
+    wait_until(|| !nodes.region(a).version().has_pending_tails()).await;
+    let manifest_a = nodes.region(a).manifest_ctx.manifest().await;
+    common_telemetry::info!(
+        "manifest after NODE_A's tail replay: v{} flushed entry {} tails {:?}; NODE_A's WAL {:?}",
+        manifest_a.manifest_version,
+        manifest_a.flushed_entry_id,
+        manifest_a.pending_tails,
+        stored_entry_ids(&nodes.log_store_a, nodes.region_id).await
+    );
+    let scanned = nodes.scan(a).await;
+    common_telemetry::info!("scan of NODE_A after its lease: {scanned:?}");
+    assert_eq!(expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]), scanned);
+
+    // New writes and updates of existing keys win over every earlier row.
+    nodes.put(a, build_rows(9, 10)).await;
+    nodes.put(a, build_rows_for_key("6", 6, 7, 66)).await;
+    nodes.put(a, build_rows_for_key("3", 3, 4, 333)).await;
+    nodes.put(a, build_rows_for_key("1", 1, 2, 11)).await;
+    let scanned = nodes.scan(a).await;
+    common_telemetry::info!("scan of NODE_A after new writes: {scanned:?}");
+    assert_eq!(
+        expected_rows(0, 10, &[(0, 100.0), (1, 11.0), (3, 333.0), (6, 66.0)]),
+        scanned
+    );
+}
+
+/// As [test_late_handover_commit_after_rollback], but the default close the next heartbeat of
+/// [NODE_B] sends stops the region before its handover takes the manifest lock: the handover
+/// fails, the manifest keeps its version, and [NODE_A] commits and reads as if no migration ran.
+#[tokio::test]
+async fn test_close_before_late_handover_commit() {
+    let nodes = TwoNodes::new("close-before-late-handover").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    let (handover, _) = nodes.roll_back_during_handover().await;
+    let version = next_manifest_version(&nodes.region(a)).await;
+
+    nodes.close(b).await;
+    nodes.log_store_b.release_creates();
+    let result = handover.await.unwrap();
+    common_telemetry::info!("handover on NODE_B after the close: {result:?}");
+    let error = result.unwrap_err();
+    assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
+    assert!(b.get_region(nodes.region_id).is_none());
+
+    // NODE_A commits the version the handover would have taken.
+    let region = nodes.region(a);
+    flush_region(a, nodes.region_id, None).await;
+    assert_eq!(version + 1, next_manifest_version(&region).await);
+    assert!(Arc::ptr_eq(&region, &nodes.region(a)));
+    assert!(region.is_writable());
+    assert_eq!(
+        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
+        nodes.scan(a).await
+    );
+}
+
+/// As [test_late_handover_commit_after_rollback], but [NODE_A] commits a version after the
+/// rollback before the handover takes the manifest lock: the handover's commit fails, and the
+/// region on [NODE_B] stays a Follower that no reload awaits.
+#[tokio::test]
+async fn test_late_handover_after_commit_of_rolled_back_leader() {
+    let nodes = TwoNodes::new("late-handover-after-leader-commit").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    let (handover, _) = nodes.roll_back_during_handover().await;
+    let region = nodes.region(a);
+    flush_region(a, nodes.region_id, None).await;
+    let version = next_manifest_version(&region).await;
+
+    nodes.log_store_b.release_creates();
+    let result = handover.await.unwrap();
+    common_telemetry::info!("handover on NODE_B after NODE_A's commit: {result:?}");
+    let error = result.unwrap_err();
+    assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
+    let region_b = nodes.region(b);
+    common_telemetry::info!(
+        "NODE_B after the failed handover: follower {} writable {} reload pending {} manifest v{}",
+        region_b.is_follower(),
+        region_b.is_writable(),
+        region_b.manifest_ctx.is_reload_pending(),
+        region_b.manifest_ctx.manifest().await.manifest_version
+    );
+    assert!(region_b.is_follower());
+    assert!(!region_b.manifest_ctx.is_reload_pending());
+
+    // NODE_A is undisturbed: same instance, writable, at the version it committed.
+    assert!(Arc::ptr_eq(&region, &nodes.region(a)));
+    assert!(region.is_writable());
+    assert_eq!(version, next_manifest_version(&region).await);
+    assert_eq!(
+        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
+        nodes.scan(a).await
+    );
+}
+
+/// After the late handover commit [NODE_B] is writable while it awaits its Leader lease. This
+/// test writes to it directly; in a cluster the route never points to [NODE_B] in this sequence,
+/// so a client must write there anyway, which the test does not model. It records whether the
+/// writes are acknowledged, and whether they survive the default close of [NODE_B], on
+/// [NODE_A] after its reload and in a later open of the region on [NODE_B].
+#[tokio::test]
+async fn test_writes_to_late_handover_candidate() {
+    let nodes = TwoNodes::new("writes-to-late-handover-candidate").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    let (handover, _) = nodes.roll_back_during_handover().await;
+    nodes.log_store_b.release_creates();
+    handover.await.unwrap().unwrap();
+    let region_b = nodes.region(b);
+    assert!(region_b.is_writable());
+
+    let put = RegionRequest::Put(RegionPutRequest {
+        skip_wal: false,
+        rows: Rows {
+            schema: nodes.schema.clone(),
+            rows: build_rows_for_key("20", 20, 21, 20),
+        },
+        hint: None,
+        partition_expr_version: None,
+    });
+    let written = b.handle_request(nodes.region_id, put).await;
+    common_telemetry::info!("write to NODE_B: {written:?}");
+    assert_eq!(1, written.unwrap().affected_rows);
+    nodes.close(b).await;
+
+    nodes.reload_a_and_lease().await;
+    let scanned_a = nodes.scan(a).await;
+    common_telemetry::info!("scan of NODE_A after its reload: {scanned_a:?}");
+    assert_eq!(expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]), scanned_a);
+
+    let reopened = b
+        .handle_request(
+            nodes.region_id,
+            RegionRequest::Open(RegionOpenRequest {
+                engine: String::new(),
+                table_dir: nodes.table_dir.clone(),
+                options: cluster_wal_options(),
+                skip_wal_replay: false,
+                path_type: PathType::Bare,
+                checkpoint: None,
+                requirements: Default::default(),
+            }),
+        )
+        .await;
+    common_telemetry::info!("open on NODE_B: {reopened:?}");
+    reopened.unwrap();
+    let rows_b = nodes.region(b).version().memtables.num_rows();
+    common_telemetry::info!("rows NODE_B's open replayed into its memtable: {rows_b}");
 }

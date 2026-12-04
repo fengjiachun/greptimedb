@@ -811,6 +811,32 @@ impl TestEnv {
         .unwrap()
     }
 
+    /// Creates an engine of datanode `node_id` on `log_store`, sharing this environment's data
+    /// storage as another datanode of the cluster does.
+    pub(crate) async fn create_engine_of_node<S: LogStore>(
+        &mut self,
+        node_id: u64,
+        config: MitoConfig,
+        log_store: Arc<S>,
+    ) -> MitoEngine {
+        let object_store_manager = Arc::new(self.create_object_store_manager());
+        self.object_store_manager = Some(object_store_manager.clone());
+        MitoEngine::new_for_test(
+            &self.data_home().display().to_string(),
+            config,
+            log_store,
+            object_store_manager,
+            None,
+            None,
+            Arc::new(StdTimeProvider),
+            self.schema_metadata_manager.clone(),
+            Arc::new(FileReferenceManager::new(Some(node_id))),
+            self.partition_expr_fetcher.clone(),
+        )
+        .await
+        .unwrap()
+    }
+
     /// Creates a new engine with specific config on an [ObjectStoreLogStore] that
     /// keeps its objects in memory, opened as datanode 0 in the standalone
     /// generation. Returns the store so that a test can drive its testing hooks.
