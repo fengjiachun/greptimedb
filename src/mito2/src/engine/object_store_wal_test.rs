@@ -38,6 +38,7 @@ use log_store::ObjectStoreLogStore;
 use object_store::ObjectStore;
 use object_store::layers::mock::{self, BytesRange, MockLayerBuilder, RpRead, oio};
 use object_store::services::Memory;
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use partition::expr::col;
 use rstest::rstest;
 use store_api::ManifestVersion;
@@ -62,6 +63,7 @@ use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::listener::{EventListener, FlushCancellationListener};
 use crate::engine::open_test::new_dummy_fetcher;
 use crate::engine::region_hook::{RegionHook, RegionHookRef};
+use crate::engine::tail_replay_test::TailReplayListener;
 use crate::error::Error;
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::manifest::storage::{checkpoint_file, delta_file, gen_path, manifest_dir};
@@ -2815,6 +2817,8 @@ struct TwoNodes {
     log_store_b: Arc<ObjectStoreLogStore>,
     engine_a: MitoEngine,
     engine_b: MitoEngine,
+    /// Records the tail replays of [NODE_B] and holds their commits while asked to.
+    listener_b: Arc<TailReplayListener>,
     region_id: RegionId,
     table_dir: String,
     schema: Vec<ColumnSchema>,
@@ -2826,6 +2830,7 @@ impl TwoNodes {
         let wal_store = ObjectStore::new(Memory::default()).unwrap();
         let mut engines = Vec::new();
         let mut log_stores = Vec::new();
+        let listener_b = Arc::new(TailReplayListener::default());
         for node_id in [NODE_A, NODE_B] {
             let log_store = ObjectStoreLogStore::try_new(
                 wal_store.clone(),
@@ -2835,8 +2840,9 @@ impl TwoNodes {
             )
             .await
             .unwrap();
+            let listener = (node_id == NODE_B).then(|| listener_b.clone() as _);
             let engine = env
-                .create_engine_of_node(node_id, MitoConfig::default(), log_store.clone())
+                .create_engine_of_node(node_id, MitoConfig::default(), log_store.clone(), listener)
                 .await;
             engine.require_write_lease();
             engine.freeze_lease_clock(Instant::now());
@@ -2864,6 +2870,7 @@ impl TwoNodes {
             log_store_b,
             engine_a,
             engine_b,
+            listener_b,
             region_id,
             table_dir,
             schema,
@@ -3302,4 +3309,61 @@ async fn test_writes_to_late_handover_candidate() {
     reopened.unwrap();
     let rows_b = nodes.region(b).version().memtables.num_rows();
     common_telemetry::info!("rows NODE_B's open replayed into its memtable: {rows_b}");
+}
+
+/// After the rollback [NODE_A] acknowledges rows `[10, 12)` written without the WAL. The late
+/// handover commits, [NODE_A]'s next flush writes an SST of its memtable, the commit conflicts
+/// and [NODE_A] reloads from the manifest and its WAL. The acknowledged rows are lost: the only
+/// copy left is the SST of the failed flush, which the manifest does not reference, as a
+/// conflict may have persisted the edit and its SSTs are kept.
+#[tokio::test]
+async fn test_skip_wal_rows_after_late_handover_commit() {
+    let nodes = TwoNodes::new("skip-wal-rows-after-late-handover").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    let (handover, _) = nodes.roll_back_during_handover().await;
+    let put = RegionRequest::Put(RegionPutRequest {
+        skip_wal: true,
+        rows: Rows {
+            schema: nodes.schema.clone(),
+            rows: build_rows(10, 12),
+        },
+        hint: None,
+        partition_expr_version: None,
+    });
+    let written = a.handle_request(nodes.region_id, put).await.unwrap();
+    assert_eq!(2, written.affected_rows);
+    assert!(a.has_skip_wal_writes(nodes.region_id));
+    // NODE_B commits no tail replay before its close.
+    nodes.listener_b.hold_from(1);
+    nodes.log_store_b.release_creates();
+    handover.await.unwrap().unwrap();
+    nodes.close(b).await;
+
+    nodes.reload_a_and_lease().await;
+
+    // The rows written without the WAL are gone; every other acknowledged row is read.
+    assert_eq!(
+        expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]),
+        nodes.scan(a).await
+    );
+    // One stored SST is not in the manifest: the failed flush's, holding the 9 rows its
+    // memtable had (keys 0, 3 to 8, 10 and 11).
+    let store = nodes._env.get_object_store().unwrap();
+    let region_dir = region_dir_from_table_dir(&nodes.table_dir, nodes.region_id, PathType::Bare);
+    let manifest = nodes.region(a).manifest_ctx.manifest().await;
+    let mut orphans = Vec::new();
+    for entry in store.list(&region_dir).await.unwrap() {
+        let name = entry.name();
+        if name.ends_with(".parquet")
+            && !manifest
+                .files
+                .keys()
+                .any(|id| name.starts_with(&id.to_string()))
+        {
+            let bytes = store.read(entry.path()).await.unwrap().to_bytes();
+            let reader = SerializedFileReader::new(bytes).unwrap();
+            orphans.push(reader.metadata().file_metadata().num_rows());
+        }
+    }
+    assert_eq!(vec![9], orphans);
 }

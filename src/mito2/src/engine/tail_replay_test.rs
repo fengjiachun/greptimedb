@@ -101,7 +101,7 @@ const REMOTE_NODE_ID: u64 = 1;
 
 /// Records the tail replays of an engine, and holds their commits while asked to.
 #[derive(Default)]
-struct TailReplayListener {
+pub(crate) struct TailReplayListener {
     commits: AtomicUsize,
     /// Commit attempts numbered from it on wait until it changes; 0 holds none.
     held_from: AtomicUsize,
@@ -219,7 +219,7 @@ impl EventListener for TailReplayListener {
 }
 
 impl TailReplayListener {
-    fn hold_from(&self, attempt: usize) {
+    pub(crate) fn hold_from(&self, attempt: usize) {
         self.held_from.store(attempt, Ordering::Relaxed);
     }
 
@@ -231,11 +231,11 @@ impl TailReplayListener {
         self.discard_releases.load(Ordering::Relaxed)
     }
 
-    fn commit_ends(&self) -> usize {
+    pub(crate) fn commit_ends(&self) -> usize {
         self.commit_ends.load(Ordering::Relaxed)
     }
 
-    fn commits(&self) -> usize {
+    pub(crate) fn commits(&self) -> usize {
         self.commits.load(Ordering::Relaxed)
     }
 
