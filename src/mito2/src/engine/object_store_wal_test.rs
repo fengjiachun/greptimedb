@@ -4059,3 +4059,56 @@ async fn test_takeover_after_its_caller_gave_up(#[case] delay: TakeoverDelay) {
     }
     nodes.assert_nothing_committed_by_b().await;
 }
+
+/// The lease of [NODE_B] expires while a handover nobody waits for runs. The log store refuses
+/// its hand-off, so the handover fails and a retry succeeds under a renewed lease; a handover
+/// that is past its hand-off (`handed_off`) commits without a lease.
+#[rstest]
+#[tokio::test]
+async fn test_handover_after_the_lease_of_its_node_expired(
+    #[values(false, true)] handed_off: bool,
+) {
+    let nodes = TwoNodes::new("handover-node-lease-expired").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    nodes
+        .log_store_b
+        .set_io_permit(b.object_store_wal_io_permit())
+        .unwrap();
+    nodes.write_behind_candidate().await;
+    let last = nodes.downgrade_a().await;
+    let version = nodes.manifest(a).await.manifest_version;
+    nodes.listener_b.hold_from(1);
+    nodes.log_store_b.hold_creates();
+    let request = nodes.upgrade_request(Some(last));
+    nodes
+        .give_up_catchups(1, vec![request], nodes.wait_for_held_handoff())
+        .await;
+    let expired = Instant::now() + Duration::from_secs(90);
+
+    let region = nodes.region(b);
+    if handed_off {
+        let manager = region.manifest_ctx.manifest_manager.write().await;
+        nodes.log_store_b.release_creates();
+        // Durable only after the hand-off of the handover.
+        nodes
+            .log_store_b
+            .handoff(&region.provider, last)
+            .await
+            .unwrap();
+        b.freeze_lease_clock(expired);
+        drop(manager);
+        wait_until(|| nodes.region(b).is_writable()).await;
+        assert_eq!(version + 1, nodes.manifest(b).await.manifest_version);
+        return;
+    }
+    b.freeze_lease_clock(expired);
+    nodes.log_store_b.release_creates();
+    wait_until(|| !b.is_region_catching_up(nodes.region_id)).await;
+    assert!(region.is_follower());
+    assert_eq!(version, nodes.manifest(b).await.manifest_version);
+
+    b.renew_node_lease(expired + Duration::from_secs(60));
+    let retried = b.handle_batch_catchup_requests(1, vec![request]).await;
+    retried.unwrap().pop().unwrap().1.unwrap();
+    assert_eq!(version + 1, nodes.manifest(b).await.manifest_version);
+}
