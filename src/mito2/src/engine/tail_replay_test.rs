@@ -120,6 +120,8 @@ pub(crate) struct TailReplayListener {
     leader_lease_wait_ends: AtomicUsize,
     became_writable: AtomicUsize,
     backfill_saves: AtomicUsize,
+    /// Parks a catchup on the worker before it reopens its region from the latest manifest.
+    pub(crate) park_catchup_reopen: Gate,
     park_flush: Gate,
     park_deferred_work: Gate,
     park_rebuild_admitted: Gate,
@@ -165,6 +167,10 @@ impl EventListener for TailReplayListener {
 
     fn on_region_became_writable(&self, _region_id: RegionId) {
         self.became_writable.fetch_add(1, Ordering::Release);
+    }
+
+    async fn on_catchup_reopen_begin(&self, _region_id: RegionId) {
+        self.park_catchup_reopen.pass().await;
     }
 
     async fn on_flush_begin(&self, _: RegionId) {
