@@ -69,7 +69,7 @@ use crate::manifest::action::{
     PendingTail, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
 use crate::manifest::storage::{checkpoint_file, delta_file, gen_path, manifest_dir};
-use crate::region::MitoRegionRef;
+use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::file::FileMeta;
 use crate::sst::location::region_dir_from_table_dir;
@@ -3512,4 +3512,229 @@ async fn test_skip_wal_rows_after_late_handover_commit() {
     // One stored SST is not in the manifest: the failed flush's, holding the 10 rows its
     // memtable had (keys 0, 3 to 8 and 10 to 12).
     assert_eq!(vec![10], nodes.unreferenced_ssts(a).await);
+}
+
+/// What a source that a takeover does not hear from goes through before the takeover commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeoverSource {
+    /// Its lease expires, and its countdown makes the region a Follower.
+    LeaseExpired,
+    /// It reconnects before its countdown fires, while the route marks the region downgrading,
+    /// so each heartbeat grants a DowngradingLeader lease and the region never is a Follower.
+    Reconnected,
+    /// It restarts and opens the region, a Follower until a Leader lease, before the takeover
+    /// commits.
+    Restarted,
+}
+
+impl TwoNodes {
+    /// Grants the region on [NODE_A] a lease of a heartbeat sent now and, as the datanode does
+    /// for an applied Leader lease of a region that was no leader, promotes it gracefully.
+    async fn heartbeat_a(&self, role: RegionRole, deadline: Instant) {
+        let a = &self.engine_a;
+        a.renew_node_lease(deadline);
+        let was_follower = a.role(self.region_id) == Some(RegionRole::Follower);
+        let applied = a
+            .set_region_role_with_lease(self.region_id, role, Instant::now(), deadline, None)
+            .unwrap();
+        if applied && was_follower && role == RegionRole::Leader {
+            a.set_region_role_state_gracefully(self.region_id, SettableRegionRoleState::Leader)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Sends [NODE_B] the catchup of an upgrade instruction without an entry id, and grants the
+    /// candidate lease it waits for. Returns the takeover held at its hand-off, before it takes
+    /// the manifest lock.
+    async fn start_held_takeover(
+        &self,
+    ) -> tokio::task::JoinHandle<Vec<(RegionId, Result<RegionResponse, BoxedError>)>> {
+        self.log_store_b.hold_creates();
+        let region_id = self.region_id;
+        let request = RegionCatchupRequest {
+            set_writable: true,
+            source_node_id: Some(NODE_A),
+            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
+            ..Default::default()
+        };
+        let takeover = tokio::spawn({
+            let engine = self.engine_b.clone();
+            async move {
+                engine
+                    .handle_batch_catchup_requests(1, vec![(region_id, request)])
+                    .await
+                    .unwrap()
+            }
+        });
+        let leases = self.engine_b.inner.workers.granted_leases();
+        wait_until(|| leases.is_waiting(region_id)).await;
+        self.engine_b
+            .set_region_role_with_lease(
+                region_id,
+                RegionRole::Follower,
+                Instant::now(),
+                Instant::now() + Duration::from_secs(60),
+                Some(CANDIDATE_LEASE_ID),
+            )
+            .unwrap();
+        wait_until(|| !leases.is_waiting(region_id)).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.log_store_b.wait_for_parked_creates(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!takeover.is_finished());
+        takeover
+    }
+
+    async fn commit_takeover(
+        &self,
+        takeover: tokio::task::JoinHandle<Vec<(RegionId, Result<RegionResponse, BoxedError>)>>,
+    ) {
+        self.log_store_b.release_creates();
+        let (_, result) = takeover.await.unwrap().pop().unwrap();
+        result.unwrap();
+    }
+}
+
+/// The downgrade of a migration does not reach [NODE_A], so the migration waits until
+/// [NODE_A]'s lease expired and takes the region over on [NODE_B], then rolls back. Whatever
+/// `source` went through, the next Leader lease makes it writable at the manifest it held, so
+/// it acknowledges rows on top of a version that the takeover already committed
+/// (`commit_first`) or commits afterwards. Its next commit conflicts, and the rows it
+/// acknowledged without the WAL after the rollback are lost.
+#[rstest]
+#[tokio::test]
+async fn test_takeover_commit_around_rollback(
+    #[values(
+        TakeoverSource::LeaseExpired,
+        TakeoverSource::Reconnected,
+        TakeoverSource::Restarted
+    )]
+    source: TakeoverSource,
+    #[values(true, false)] commit_first: bool,
+) {
+    let nodes = TwoNodes::new("takeover-around-rollback").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    nodes.put(a, build_rows(0, 3)).await;
+    nodes.open_on_b().await;
+    flush_region(a, nodes.region_id, None).await;
+    nodes.put(a, build_rows(3, 6)).await;
+
+    // The leases granted so far end within 60 seconds.
+    let expired = Instant::now() + Duration::from_secs(90);
+    a.freeze_lease_clock(expired);
+    let deadline = expired + Duration::from_secs(60);
+    let put = RegionRequest::Put(RegionPutRequest {
+        skip_wal: false,
+        rows: Rows {
+            schema: nodes.schema.clone(),
+            rows: build_rows(20, 21),
+        },
+        hint: None,
+        partition_expr_version: None,
+    });
+    a.handle_request(nodes.region_id, put).await.unwrap_err();
+    match source {
+        TakeoverSource::LeaseExpired => a
+            .set_region_role(nodes.region_id, RegionRole::Follower)
+            .unwrap(),
+        TakeoverSource::Reconnected => {
+            nodes
+                .heartbeat_a(RegionRole::DowngradingLeader, deadline)
+                .await;
+            assert_eq!(
+                RegionRoleState::Leader(RegionLeaderState::Downgrading),
+                nodes.region(a).state()
+            );
+        }
+        TakeoverSource::Restarted => {
+            nodes.close(a).await;
+            let request = RegionRequest::Open(RegionOpenRequest {
+                engine: String::new(),
+                table_dir: nodes.table_dir.clone(),
+                options: cluster_wal_options(),
+                skip_wal_replay: false,
+                path_type: PathType::Bare,
+                checkpoint: None,
+                requirements: Default::default(),
+            });
+            a.handle_request(nodes.region_id, request).await.unwrap();
+            assert!(nodes.region(a).is_follower());
+        }
+    }
+    let held_by_a = nodes.manifest(a).await.manifest_version;
+    let takeover = nodes.start_held_takeover().await;
+    // NODE_B commits no tail replay before its close.
+    nodes.listener_b.hold_from(1);
+    let takeover = if commit_first {
+        nodes.commit_takeover(takeover).await;
+        None
+    } else {
+        Some(takeover)
+    };
+
+    // The rollback restores the route, so the next heartbeat grants a Leader lease.
+    nodes.heartbeat_a(RegionRole::Leader, deadline).await;
+    assert!(nodes.region(a).is_writable());
+    assert_eq!(held_by_a, nodes.manifest(a).await.manifest_version);
+    nodes.put(a, build_rows(6, 9)).await;
+    let put = RegionRequest::Put(RegionPutRequest {
+        skip_wal: true,
+        rows: Rows {
+            schema: nodes.schema.clone(),
+            rows: build_rows(10, 12),
+        },
+        hint: None,
+        partition_expr_version: None,
+    });
+    let written = a.handle_request(nodes.region_id, put).await.unwrap();
+    assert_eq!(2, written.affected_rows);
+    if let Some(takeover) = takeover {
+        nodes.commit_takeover(takeover).await;
+    }
+    assert_eq!(held_by_a + 1, nodes.manifest(b).await.manifest_version);
+    nodes.close(b).await;
+    let mut acknowledged = expected_rows(0, 9, &[]);
+    acknowledged.extend(expected_rows(10, 12, &[]));
+    acknowledged.sort();
+    assert_eq!(acknowledged, nodes.scan(a).await);
+
+    nodes.reload_a().await;
+    nodes.heartbeat_a(RegionRole::Leader, deadline).await;
+    wait_until(|| !nodes.region(a).version().has_pending_tails()).await;
+    assert_eq!(expected_rows(0, 9, &[]), nodes.scan(a).await);
+}
+
+/// Rows acknowledged without the WAL survive a lease expiry that no migration follows: the
+/// region keeps its memtable as a Follower, and the next Leader lease makes it writable again.
+#[tokio::test]
+async fn test_skip_wal_rows_survive_lease_expiry() {
+    let nodes = TwoNodes::new("skip-wal-rows-lease-expiry").await;
+    let a = &nodes.engine_a;
+    let put = RegionRequest::Put(RegionPutRequest {
+        skip_wal: true,
+        rows: Rows {
+            schema: nodes.schema.clone(),
+            rows: build_rows(0, 3),
+        },
+        hint: None,
+        partition_expr_version: None,
+    });
+    a.handle_request(nodes.region_id, put).await.unwrap();
+    let expired = Instant::now() + Duration::from_secs(90);
+    a.freeze_lease_clock(expired);
+    a.set_region_role(nodes.region_id, RegionRole::Follower)
+        .unwrap();
+
+    nodes
+        .heartbeat_a(RegionRole::Leader, expired + Duration::from_secs(60))
+        .await;
+
+    assert!(a.has_skip_wal_writes(nodes.region_id));
+    flush_region(a, nodes.region_id, None).await;
+    assert_eq!(expected_rows(0, 3, &[]), nodes.scan(a).await);
 }

@@ -14,8 +14,8 @@
 
 //! Tests for manifests published by conditional create.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use common_base::readable_size::ReadableSize;
 use common_datasource::compression::CompressionType;
@@ -194,6 +194,64 @@ async fn test_commit_without_deadline_is_verified() {
     assert_eq!(1, lists.load(Ordering::Relaxed));
     assert_eq!(1, manager.last_version());
     assert_eq!(0, manager.checkpointer().last_checkpoint_version());
+}
+
+/// The requests of the empty edit a region commits to find out whether another writer advanced
+/// its manifest: one conditional PUT and one LIST if none did, and one conditional PUT and one
+/// read of the existing delta if one did.
+#[tokio::test]
+async fn test_requests_of_verified_empty_commit() {
+    let (_dir, store) = temp_store();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (writes, reads, lists) = (requests.clone(), requests.clone(), requests.clone());
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |_, args, inner| {
+            assert!(args.if_not_exists());
+            writes.lock().unwrap().push("PUT");
+            inner
+        }))
+        .reader_factory(Arc::new(move |_, _, inner| {
+            reads.lock().unwrap().push("GET");
+            inner
+        }))
+        .lister_factory(Arc::new(move |_, _, inner| {
+            lists.lock().unwrap().push("LIST");
+            inner
+        }))
+        .build()
+        .unwrap();
+    create_manager(options(&store, CompressionType::Gzip, 0, true)).await;
+    let observed = options(&store.clone().layer(layer), CompressionType::Gzip, 0, true);
+    let mut manager = open_manager(observed.clone()).await;
+    let mut stale = open_manager(observed).await;
+    let edit = || RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
+
+    requests.lock().unwrap().clear();
+    manager
+        .update_with_verification(edit(), false, false, || true)
+        .await
+        .unwrap();
+    assert_eq!(vec!["PUT", "LIST"], *requests.lock().unwrap());
+
+    // The same content at the same version is accepted as a retry, whoever wrote it.
+    requests.lock().unwrap().clear();
+    stale
+        .update_with_verification(edit(), false, false, || true)
+        .await
+        .unwrap();
+    assert_eq!(vec!["PUT", "GET", "LIST"], *requests.lock().unwrap());
+
+    manager
+        .update_with_verification(import(FileId::random()), false, false, || true)
+        .await
+        .unwrap();
+    requests.lock().unwrap().clear();
+    let error = stale
+        .update_with_verification(edit(), false, false, || true)
+        .await
+        .unwrap_err();
+    assert_conflict(&error);
+    assert_eq!(vec!["PUT", "GET"], *requests.lock().unwrap());
 }
 
 #[rstest]
