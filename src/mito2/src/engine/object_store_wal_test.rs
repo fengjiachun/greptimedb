@@ -4112,3 +4112,259 @@ async fn test_handover_after_the_lease_of_its_node_expired(
     retried.unwrap().pop().unwrap().1.unwrap();
     assert_eq!(version + 1, nodes.manifest(b).await.manifest_version);
 }
+
+// ---- Evidence for the remaining late-commit windows of #10075 ----
+// "Piece 1": a handover commits only with a candidate lease sent after it read the manifest.
+// "Piece 2": the source makes a verified empty commit before it leads again.
+
+/// Fires the hook of a verified empty commit of `region`, a Follower, and returns the result.
+async fn evidence_confirm(region: &MitoRegionRef) -> crate::error::Result<()> {
+    let hook = region.manifest_ctx.commit_catchup(|| false).await?;
+    if let Some(hook) = hook {
+        hook.fire().await;
+    }
+    Ok(())
+}
+
+/// E1. Piece 2 alone: the caller on [NODE_B] still waits, and its handover reads the manifest
+/// only after [NODE_A] confirmed (a verified empty commit) and leads again. [NODE_B] commits on top
+/// of the confirmed version and [NODE_A]'s rows written without the WAL are lost.
+#[tokio::test]
+async fn evidence_e1_confirm_alone_candidate_reads_after_confirm() {
+    let nodes = TwoNodes::new("ev-e1").await;
+    let b = nodes.engine_b.clone();
+    nodes.write_behind_candidate().await;
+    let last = nodes.downgrade_a().await;
+    nodes.listener_b.hold_from(1);
+    let reopen = &nodes.listener_b.park_catchup_reopen;
+    reopen.arm();
+    let request = nodes.upgrade_request(Some(last));
+    // The caller still waits: the batch future is kept.
+    let caller = tokio::spawn(async move { b.handle_batch_catchup_requests(1, vec![request]).await });
+    reopen.wait_entered().await;
+
+    let region_a = nodes.region(&nodes.engine_a);
+    let before = next_manifest_version(&region_a).await;
+    evidence_confirm(&region_a).await.unwrap();
+    assert_eq!(before, nodes.manifest(&nodes.engine_a).await.manifest_version);
+    nodes.roll_back_to_a().await;
+    nodes.write_after_rollback(false).await;
+    reopen.release();
+    nodes
+        .assert_committed_and_rows_lost(Instant::now() + Duration::from_secs(60))
+        .await;
+    let replies = caller.await.unwrap().unwrap();
+    assert!(replies.iter().all(|(_, r)| r.is_ok()), "{replies:?}");
+}
+
+/// E2. Piece 1's residual: a takeover (which already requires a candidate lease of a heartbeat
+/// sent after it read the manifest) whose lease arrived before the rollback, with its caller still
+/// waiting, commits after [NODE_A] leads again; rows written without the WAL are lost. With
+/// `confirm`, [NODE_A] makes a verified empty commit before it leads again (piece 2), and the
+/// takeover's commit conflicts instead.
+#[rstest]
+#[case::lease_only(false)]
+#[case::lease_and_confirm(true)]
+#[tokio::test]
+async fn evidence_e2_fresh_lease_before_rollback(#[case] confirm: bool) {
+    let nodes = TwoNodes::new("ev-e2").await;
+    let (a, b) = (&nodes.engine_a, nodes.engine_b.clone());
+    nodes.write_behind_candidate().await;
+    let expired = Instant::now() + Duration::from_secs(90);
+    let deadline = expired + Duration::from_secs(60);
+    a.freeze_lease_clock(expired);
+    a.set_region_role(nodes.region_id, RegionRole::Follower)
+        .unwrap();
+    nodes.listener_b.hold_from(1);
+    let leases = b.inner.workers.granted_leases();
+    let waiting = || leases.is_waiting(nodes.region_id);
+    nodes.log_store_b.hold_creates();
+    let request = nodes.upgrade_request(None);
+    let caller = {
+        let b = b.clone();
+        tokio::spawn(async move { b.handle_batch_catchup_requests(1, vec![request]).await })
+    };
+    wait_until(waiting).await;
+    nodes.grant_candidate_lease_to_b();
+    wait_until(|| !waiting()).await;
+    nodes.wait_for_held_handoff().await;
+
+    if confirm {
+        evidence_confirm(&nodes.region(a)).await.unwrap();
+    }
+    nodes.heartbeat_a(RegionRole::Leader, deadline).await;
+    nodes.write_after_rollback(false).await;
+    nodes.log_store_b.release_creates();
+    if !confirm {
+        nodes.assert_committed_and_rows_lost(deadline).await;
+        return;
+    }
+    let replies = caller.await.unwrap().unwrap();
+    let error = replies[0].1.as_ref().unwrap_err();
+    assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
+    assert!(nodes.region(&b).is_follower());
+    nodes.assert_nothing_committed_by_b().await;
+}
+
+/// E3. A region of a batch completed (committed, writable) before the handler timed out on
+/// another region; the migration rolls back. Without a confirm, [NODE_A] leads at the manifest it
+/// held and its rows written without the WAL are lost. With `confirm`, [NODE_A]'s verified empty
+/// commit conflicts, so it learns of the commit before it leads.
+#[rstest]
+#[case::no_confirm(false)]
+#[case::confirm(true)]
+#[tokio::test]
+async fn evidence_e3_completed_before_timeout(#[case] confirm: bool) {
+    let nodes = TwoNodes::new("ev-e3").await;
+    let b = &nodes.engine_b;
+    nodes.write_behind_candidate().await;
+    let last = nodes.downgrade_a().await;
+    nodes.listener_b.hold_from(1);
+    let replies = b
+        .handle_batch_catchup_requests(1, vec![nodes.upgrade_request(Some(last))])
+        .await
+        .unwrap();
+    assert!(replies[0].1.is_ok(), "{replies:?}");
+    assert!(nodes.region(b).is_writable());
+    if confirm {
+        let error = evidence_confirm(&nodes.region(&nodes.engine_a))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
+        return;
+    }
+    nodes.roll_back_to_a().await;
+    nodes.write_after_rollback(false).await;
+    nodes
+        .assert_committed_and_rows_lost(Instant::now() + Duration::from_secs(60))
+        .await;
+}
+
+/// E4. Times one verified empty commit (conditional PUT + LIST) per region on the local fs
+/// object store of [TestEnv], sequentially and with all regions at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn evidence_e4_verified_empty_commit_time() {
+    const N: u32 = 200;
+    const M: u32 = 1000;
+    let mut env = TestEnv::with_prefix("ev-e4").await.with_node_id(1);
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), new_log_store().await)
+        .await;
+    let mut regions = Vec::new();
+    for i in 0..N + M {
+        let region_id = RegionId::new(1, i);
+        create_leased_region_on(&engine, region_id).await;
+        engine
+            .set_region_role(region_id, RegionRole::Follower)
+            .unwrap();
+        regions.push(engine.get_region(region_id).unwrap());
+    }
+    assert!(regions[0].manifest_ctx.is_conditional_publication());
+    let mut times = Vec::new();
+    for region in &regions[..N as usize] {
+        let start = Instant::now();
+        evidence_confirm(region).await.unwrap();
+        times.push(start.elapsed());
+    }
+    times.sort();
+    let total: Duration = times.iter().sum();
+    println!(
+        "E4 sequential n={N} mean={:?} p50={:?} p99={:?} max={:?}",
+        total / N,
+        times[N as usize / 2],
+        times[N as usize * 99 / 100],
+        times[N as usize - 1]
+    );
+    let start = Instant::now();
+    futures::future::join_all(regions[N as usize..].iter().map(evidence_confirm))
+        .await
+        .into_iter()
+        .for_each(|r| r.unwrap());
+    println!("E4 concurrent n={M} wall={:?}", start.elapsed());
+}
+
+/// E5. The rollback-only variant with today's instruction: at rollback the metasrv sends the
+/// source an upgrade (a catchup with `set_writable`, no entry id, no source, no candidate lease
+/// id) before it reverts the route. After a candidate's commit the first such catchup fails with a
+/// conflict and the next one reopens from the newer manifest; the source then leads and keeps
+/// every row it acknowledges, including those written without the WAL.
+#[tokio::test]
+async fn evidence_e5_rollback_catchup_on_source() {
+    let nodes = TwoNodes::new("ev-e5").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    nodes.write_behind_candidate().await;
+    let last = nodes.downgrade_a().await;
+    nodes.listener_b.hold_from(1);
+    let replies = b
+        .handle_batch_catchup_requests(1, vec![nodes.upgrade_request(Some(last))])
+        .await
+        .unwrap();
+    assert!(replies[0].1.is_ok(), "{replies:?}");
+    let source_catchup = || RegionCatchupRequest {
+        set_writable: true,
+        ..Default::default()
+    };
+    let region_before = nodes.region(a);
+    let start = Instant::now();
+    let first = a
+        .handle_batch_catchup_requests(1, vec![(nodes.region_id, source_catchup())])
+        .await
+        .unwrap();
+    let first_elapsed = start.elapsed();
+    println!(
+        "E5 first catchup on source: ok={} in {first_elapsed:?}, replaced={}",
+        first[0].1.is_ok(),
+        !Arc::ptr_eq(&region_before, &nodes.region(a))
+    );
+    assert!(first[0].1.is_ok(), "{first:?}");
+    assert_eq!(
+        nodes.manifest(b).await.manifest_version + 1,
+        nodes.manifest(a).await.manifest_version
+    );
+    nodes.close(b).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    nodes.heartbeat_a(RegionRole::Leader, deadline).await;
+    wait_until(|| !nodes.region(a).version().has_pending_tails()).await;
+    assert!(nodes.region(a).is_writable());
+    nodes.write_after_rollback(false).await;
+    flush_region(a, nodes.region_id, None).await;
+    assert_eq!(acknowledged_after_rollback(), nodes.scan(a).await);
+}
+
+/// E6. The rollback-only variant through a catchup, for a source whose lease expired with rows
+/// written without the WAL in its memtable (the takeover path): the catchup reopens the region,
+/// as its memtable is not empty, and the rows are dropped.
+#[tokio::test]
+async fn evidence_e6_rollback_catchup_on_expired_source_with_skip_wal_rows() {
+    let nodes = TwoNodes::new("ev-e6").await;
+    let a = &nodes.engine_a;
+    let put = RegionRequest::Put(RegionPutRequest {
+        skip_wal: true,
+        rows: Rows {
+            schema: nodes.schema.clone(),
+            rows: build_rows(0, 3),
+        },
+        hint: None,
+        partition_expr_version: None,
+    });
+    a.handle_request(nodes.region_id, put).await.unwrap();
+    let expired = Instant::now() + Duration::from_secs(90);
+    a.freeze_lease_clock(expired);
+    a.set_region_role(nodes.region_id, RegionRole::Follower)
+        .unwrap();
+    let request = RegionCatchupRequest {
+        set_writable: true,
+        ..Default::default()
+    };
+    let replies = a
+        .handle_batch_catchup_requests(1, vec![(nodes.region_id, request)])
+        .await
+        .unwrap();
+    println!("E6 catchup on source: ok={}", replies[0].1.is_ok());
+    nodes
+        .heartbeat_a(RegionRole::Leader, expired + Duration::from_secs(60))
+        .await;
+    let rows = nodes.scan(a).await;
+    println!("E6 rows after catchup and Leader lease: {}", rows.len());
+    assert!(rows.is_empty(), "{rows:?}");
+}
