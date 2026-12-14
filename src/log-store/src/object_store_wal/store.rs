@@ -1089,7 +1089,7 @@ impl LogStore for ObjectStoreLogStore {
     fn flush_candidates(&self) -> Vec<RegionId> {
         // A soft threshold: closed regions and recovery retention can still
         // pin objects. The engine decides which candidates it can flush.
-        const FLUSH_OBJECT_THRESHOLD: usize = 1_200;
+        const FLUSH_OBJECT_THRESHOLD: usize = 1_000_000;
         if self.stopped.load(Ordering::Acquire) {
             return Vec::new();
         }
