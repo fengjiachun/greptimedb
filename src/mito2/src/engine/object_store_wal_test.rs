@@ -33,7 +33,9 @@ use common_wal::config::object_store::{AckMode, FIXED_DIRECTORY_GENERATION, Obje
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
 use datatypes::value::Value;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use log_store::ObjectStoreLogStore;
+use log_store::noop::log_store::NoopLogStore;
 use object_store::ObjectStore;
 use object_store::layers::mock::{self, BytesRange, MockLayerBuilder, RpRead, oio};
 use object_store::services::Memory;
@@ -75,6 +77,7 @@ use crate::test_util::{
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
 use crate::wal::EntryId;
+use crate::wal::raw_entry_reader::{EntryStream, RawEntryReader, RegionEntryStream};
 use crate::worker::CHECK_REGION_INTERVAL;
 
 pub(crate) fn wal_config() -> ObjectStoreWalConfig {
@@ -438,39 +441,119 @@ async fn test_open_region_replays_only_its_own_entries() {
     assert_eq!(3, count_rows(&engine, region_a).await);
 }
 
+/// Counts the reads of several regions.
+struct RegionsReader(Arc<dyn RawEntryReader>, Arc<AtomicUsize>);
+
+impl RawEntryReader for RegionsReader {
+    fn read(&self, provider: &Provider, id: EntryId) -> Result<EntryStream<'static>, Error> {
+        self.0.read(provider, id)
+    }
+
+    fn read_regions(
+        &self,
+        regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> BoxFuture<'_, Result<RegionEntryStream<'static>, Error>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.read_regions(regions)
+    }
+}
+
+/// Opens regions in one batch, first while the last object with entries of region 2 is missing.
+/// Region 3 has entries after that object.
+#[rstest]
 #[tokio::test]
-async fn test_batch_open_regions_with_object_store_wal() {
+async fn test_batch_open_regions_with_object_store_wal(#[values(1, 4)] parallelism: usize) {
     let mut env = TestEnv::with_prefix("object-store-wal-batch-open").await;
-    let (engine, _) = new_engine(&mut env).await;
+    let wal = ObjectStore::new(Memory::default()).unwrap();
+    let log_store =
+        ObjectStoreLogStore::try_new(wal.clone(), &wal_config(), 0, FIXED_DIRECTORY_GENERATION)
+            .await
+            .unwrap();
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store)
+        .await;
 
     let mut regions = Vec::new();
-    for i in 1..=3 {
+    for i in [1, 3, 2] {
         let region_id = RegionId::new(1, i);
         let num_rows = i as usize + 1;
         let table_dir = create_region_with_rows(&engine, region_id, 0, num_rows).await;
-        close_region(&engine, region_id).await;
         regions.push((region_id, table_dir, num_rows));
     }
+    let broken = RegionId::new(1, 2);
+    let schema = rows_schema(&CreateRequestBuilder::new().build());
+    put_range(&engine, broken, &schema, 3, 5).await;
+    regions[2].2 = 5;
+    let objects = wal
+        .list_with("cluster-a/wal/")
+        .recursive(true)
+        .await
+        .unwrap();
+    let lost = objects.iter().map(|object| object.path()).max().unwrap();
+    let content = wal.read(lost).await.unwrap();
+    wal.delete(lost).await.unwrap();
+    put_range(&engine, regions[1].0, &schema, 4, 6).await;
+    regions[1].2 = 6;
 
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader = RegionsReader(engine.inner.wal_raw_entry_reader().unwrap(), reads.clone());
+    *engine.inner.wal_raw_entry_reader.write().unwrap() = Some(Arc::new(reader));
     let requests = regions
         .iter()
         .map(|(region_id, table_dir, _)| (*region_id, open_request(table_dir.clone())))
-        .collect();
-    let responses = engine
-        .handle_batch_open_requests(4, requests)
-        .await
-        .unwrap();
-    assert_eq!(regions.len(), responses.len());
-    for (_, response) in responses {
-        response.unwrap();
+        .collect::<Vec<_>>();
+    for is_lost in [true, false] {
+        for (region_id, _, _) in &regions {
+            close_region(&engine, *region_id).await;
+        }
+        let responses = engine.handle_batch_open_requests(parallelism, requests.clone());
+        let responses = tokio::time::timeout(Duration::from_secs(60), responses)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(regions.len(), responses.len());
+        for (region_id, response) in responses {
+            let is_open = !is_lost || region_id != broken;
+            assert_eq!(is_open, response.is_ok(), "{region_id}: {response:?}");
+            assert_eq!(is_open, engine.is_region_exists(region_id));
+        }
+        for (region_id, _, num_rows) in &regions {
+            if !is_lost || *region_id != broken {
+                let provider = object_store_provider(*region_id);
+                assert_eq!(provider, engine.get_region(*region_id).unwrap().provider);
+                assert_eq!(*num_rows, count_rows(&engine, *region_id).await);
+            }
+        }
+        wal.write(lost, content.clone()).await.unwrap();
     }
 
-    for (region_id, _, num_rows) in regions {
-        assert_eq!(
-            object_store_provider(region_id),
-            engine.get_region(region_id).unwrap().provider
-        );
-        assert_eq!(num_rows, count_rows(&engine, region_id).await);
+    // Each batch took one read, and a region on its own takes none.
+    close_region(&engine, broken).await;
+    let alone = engine.handle_batch_open_requests(parallelism, requests[2..].to_vec());
+    alone.await.unwrap().remove(0).1.unwrap();
+    assert_eq!(5, count_rows(&engine, broken).await);
+    assert_eq!(2, reads.load(Ordering::Relaxed));
+}
+
+/// Regions with object store WAL options open in one batch on a log store without entries.
+#[tokio::test]
+async fn test_batch_open_regions_with_noop_wal() {
+    let mut env = TestEnv::with_prefix("noop-wal-batch-open").await;
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), Arc::new(NoopLogStore))
+        .await;
+    let mut requests = Vec::new();
+    for region_id in [RegionId::new(1, 1), RegionId::new(1, 2)] {
+        requests.push((
+            region_id,
+            open_request(create_region(&engine, region_id).await.0),
+        ));
+        close_region(&engine, region_id).await;
+    }
+    let responses = engine.handle_batch_open_requests(1, requests);
+    let responses = tokio::time::timeout(Duration::from_secs(60), responses).await;
+    for (_, response) in responses.unwrap().unwrap() {
+        response.unwrap();
     }
 }
 

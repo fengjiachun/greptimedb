@@ -1178,17 +1178,21 @@ struct EngineInner {
     extension_range_provider_factory: Option<BoxedExtensionRangeProviderFactory>,
 }
 
-type TopicGroupedRegionOpenRequests = HashMap<String, Vec<(RegionId, RegionOpenRequest)>>;
+type RegionOpenRequests = Vec<(RegionId, RegionOpenRequest)>;
+type TopicGroupedRegionOpenRequests = HashMap<String, RegionOpenRequests>;
 
-/// Returns requests([TopicGroupedRegionOpenRequests]) grouped by topic and remaining requests.
+/// Returns requests([TopicGroupedRegionOpenRequests]) grouped by topic, requests of regions that
+/// use the object store WAL and remaining requests.
 fn prepare_batch_open_requests(
-    requests: Vec<(RegionId, RegionOpenRequest)>,
+    requests: RegionOpenRequests,
 ) -> Result<(
     TopicGroupedRegionOpenRequests,
-    Vec<(RegionId, RegionOpenRequest)>,
+    RegionOpenRequests,
+    RegionOpenRequests,
 )> {
-    let mut topic_to_regions: HashMap<String, Vec<(RegionId, RegionOpenRequest)>> = HashMap::new();
-    let mut remaining_regions: Vec<(RegionId, RegionOpenRequest)> = Vec::new();
+    let mut topic_to_regions = TopicGroupedRegionOpenRequests::new();
+    let mut object_store_regions = RegionOpenRequests::new();
+    let mut remaining_regions = RegionOpenRequests::new();
     for (region_id, request) in requests {
         match parse_wal_options(&request.options).context(SerdeJsonSnafu)? {
             WalOptions::Kafka(options) => {
@@ -1197,13 +1201,14 @@ fn prepare_batch_open_requests(
                     .or_default()
                     .push((region_id, request));
             }
-            WalOptions::RaftEngine | WalOptions::Noop | WalOptions::ObjectStore(_) => {
+            WalOptions::ObjectStore(_) => object_store_regions.push((region_id, request)),
+            WalOptions::RaftEngine | WalOptions::Noop => {
                 remaining_regions.push((region_id, request));
             }
         }
     }
 
-    Ok((topic_to_regions, remaining_regions))
+    Ok((topic_to_regions, object_store_regions, remaining_regions))
 }
 
 impl EngineInner {
@@ -1251,28 +1256,44 @@ impl EngineInner {
         Ok(region.metadata())
     }
 
-    async fn open_topic_regions(
+    /// Opens regions whose entries one read of the WAL distributes: the regions of `topic`, which
+    /// together hold one of `permits`, or without a topic regions that use the object store WAL,
+    /// each of which holds one until it waits for entries.
+    async fn open_regions_together(
         &self,
-        topic: String,
-        region_requests: Vec<(RegionId, RegionOpenRequest)>,
+        topic: Option<String>,
+        region_requests: RegionOpenRequests,
+        permits: Arc<Semaphore>,
     ) -> Result<Vec<(RegionId, Result<AffectedRows>)>> {
+        // Safety: the semaphore is never closed.
+        let topic_permit = match &topic {
+            Some(_) => Some(permits.acquire().await.unwrap()),
+            None => None,
+        };
         let now = Instant::now();
         let region_ids = region_requests
             .iter()
             .map(|(region_id, _)| *region_id)
             .collect::<Vec<_>>();
-        let provider = Provider::kafka_provider(topic);
+        let wal = match &topic {
+            Some(topic) => format!("topic '{topic}'"),
+            None => "the object store WAL".to_string(),
+        };
         let (distributor, entry_receivers) = build_wal_entry_distributor_and_receivers(
-            provider.clone(),
+            topic.map(Provider::kafka_provider),
             self.wal_raw_entry_reader()?,
             &region_ids,
             DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE,
         );
 
         let mut responses = Vec::with_capacity(region_requests.len());
-        for ((region_id, request), entry_receiver) in
+        for ((region_id, request), mut entry_receiver) in
             region_requests.into_iter().zip(entry_receivers)
         {
+            if topic_permit.is_none() {
+                // Safety: the semaphore is never closed.
+                entry_receiver.open_permit = Some(permits.clone().acquire_owned().await.unwrap());
+            }
             let (request, receiver) =
                 WorkerRequest::new_open_region_request(region_id, request, Some(entry_receiver));
             self.workers.submit_to_worker(region_id, request).await?;
@@ -1286,15 +1307,14 @@ impl EngineInner {
         let responses = join_all(responses).await;
         // A region that missed entries has reported its own error.
         if let Err(err) = distribution.await {
-            error!(err; "WAL distribution of {} failed", provider);
+            error!(err; "WAL distribution of {} failed", wal);
         }
 
         let num_failure = responses.iter().filter(|r| r.is_err()).count();
         info!(
-            "Opened {} regions for topic '{}', failures: {}, elapsed: {:?}",
+            "Opened {} regions for {}, failures: {}, elapsed: {:?}",
             region_ids.len() - num_failure,
-            // Safety: provider is kafka provider.
-            provider.as_kafka_provider().unwrap(),
+            wal,
             num_failure,
             now.elapsed(),
         );
@@ -1304,26 +1324,39 @@ impl EngineInner {
     async fn handle_batch_open_requests(
         &self,
         parallelism: usize,
-        requests: Vec<(RegionId, RegionOpenRequest)>,
+        requests: RegionOpenRequests,
     ) -> Result<Vec<(RegionId, Result<AffectedRows>)>> {
         let semaphore = Arc::new(Semaphore::new(parallelism));
-        let (topic_to_region_requests, remaining_region_requests) =
-            prepare_batch_open_requests(requests)?;
-        let mut responses =
-            Vec::with_capacity(topic_to_region_requests.len() + remaining_region_requests.len());
+        let num_requests = requests.len();
+        let (
+            topic_to_region_requests,
+            mut object_store_region_requests,
+            mut remaining_region_requests,
+        ) = prepare_batch_open_requests(requests)?;
+        // A lone region reads its WAL directly.
+        if object_store_region_requests.len() < 2 {
+            remaining_region_requests.append(&mut object_store_region_requests);
+        }
+        let mut responses = Vec::with_capacity(num_requests);
 
         if !topic_to_region_requests.is_empty() {
             let mut tasks = Vec::with_capacity(topic_to_region_requests.len());
             for (topic, region_requests) in topic_to_region_requests {
-                let semaphore_moved = semaphore.clone();
-                tasks.push(async move {
-                    // Safety: semaphore must exist
-                    let _permit = semaphore_moved.acquire().await.unwrap();
-                    self.open_topic_regions(topic, region_requests).await
-                })
+                tasks.push(self.open_regions_together(
+                    Some(topic),
+                    region_requests,
+                    semaphore.clone(),
+                ))
             }
             let r = try_join_all(tasks).await?;
             responses.extend(r.into_iter().flatten());
+        }
+
+        if !object_store_region_requests.is_empty() {
+            let r = self
+                .open_regions_together(None, object_store_region_requests, semaphore.clone())
+                .await?;
+            responses.extend(r);
         }
 
         if !remaining_region_requests.is_empty() {
@@ -1447,7 +1480,7 @@ impl EngineInner {
             .map(|(region_id, _)| *region_id)
             .collect::<Vec<_>>();
         let (distributor, entry_receivers) = build_wal_entry_distributor_and_receivers(
-            provider.clone(),
+            Some(provider.clone()),
             self.wal_raw_entry_reader()?,
             &region_ids,
             DEFAULT_ENTRY_RECEIVER_BUFFER_SIZE,
