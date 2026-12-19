@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["append_row_group","build_row_group_encoder"],"struct":["CompactPageStore","CompactPageStoreFactory","EncodedRowGroup","PartBuffer","RowGroupBatchWriter","RowGroupEncoder","RowGroupFile"]};
