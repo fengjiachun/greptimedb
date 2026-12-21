@@ -171,7 +171,10 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
             output.put_slice(&record.payload);
         }
 
-        if region_id != RELEASE_REGION_ID && compress_segment(&mut output, segment_start) {
+        if region_id != RELEASE_REGION_ID
+            && compression_enabled()
+            && compress_segment(&mut output, segment_start)
+        {
             version = BLOCK_VERSION;
         }
         let segment = &output[segment_start..];
@@ -215,6 +218,13 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
         footer: directory,
         trailer,
     })
+}
+
+/// Benchmark-only switch: `OSWAL_BENCH_COMPRESS=off` writes every segment in the v1 layout.
+fn compression_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("OSWAL_BENCH_COMPRESS").as_deref() != Ok("off"));
+    *ENABLED
 }
 
 /// A zero entry count cannot occur in a v1 segment. It introduces a block

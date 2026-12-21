@@ -494,7 +494,7 @@ impl ObjectStoreLogStore {
             deletes: FuturesUnordered::new(),
             failed_deletes: HashSet::new(),
             flush_interval: config.flush_interval,
-            durable_batch_wait: config.durable_batch_wait,
+            durable_batch_wait: bench_durable_batch_wait().or(config.durable_batch_wait),
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_tx,
             #[cfg(any(test, feature = "testing"))]
@@ -4073,6 +4073,14 @@ async fn stale_conflict(
         epoch,
     }
     .fail()
+}
+
+/// Benchmark-only override, in microseconds, for images whose WAL settings the benchmark owns.
+fn bench_durable_batch_wait() -> Option<Duration> {
+    let micros = std::env::var("OSWAL_BENCH_DURABLE_BATCH_WAIT_US").ok()?;
+    Some(Duration::from_micros(
+        micros.parse().expect("OSWAL_BENCH_DURABLE_BATCH_WAIT_US"),
+    ))
 }
 
 #[cfg(test)]
