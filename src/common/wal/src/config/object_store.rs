@@ -80,6 +80,10 @@ pub struct ObjectStoreWalConfig {
     /// [`MIN_FLUSH_INTERVAL`], defaults to 100ms.
     #[serde(with = "humantime_serde")]
     pub flush_interval: Duration,
+    /// Optional time from the first durable append until an idle upload slot
+    /// may take the batch. The periodic and size triggers still apply.
+    #[serde(with = "humantime_serde", skip_serializing_if = "Option::is_none")]
+    pub durable_batch_wait: Option<Duration>,
     /// The max size of a single batch object, defaults to 8MiB.
     pub max_batch_bytes: ReadableSize,
     /// When an append returns, defaults to `durable`.
@@ -108,6 +112,7 @@ impl Default for ObjectStoreWalConfig {
             storage_provider: String::new(),
             prefix: "wal".to_string(),
             flush_interval: Duration::from_millis(100),
+            durable_batch_wait: None,
             max_batch_bytes: ReadableSize::mb(8),
             ack_mode: AckMode::Durable,
             max_unpersisted_bytes: ReadableSize::mb(64),
@@ -145,6 +150,15 @@ impl ObjectStoreWalConfig {
                 field: "flush_interval",
                 value: format!("{:?}", self.flush_interval),
                 reason: format!("must be at least {MIN_FLUSH_INTERVAL:?}"),
+            });
+        }
+        if let Some(wait) = self.durable_batch_wait
+            && (wait.is_zero() || wait >= self.flush_interval)
+        {
+            return Err(InvalidSetting {
+                field: "durable_batch_wait",
+                value: format!("{wait:?}"),
+                reason: "must be positive and shorter than flush_interval".to_string(),
             });
         }
         if self.max_batch_bytes.as_bytes() == 0 {
@@ -239,6 +253,18 @@ mod tests {
     #[test]
     fn test_validate() {
         assert_eq!(Ok(()), ObjectStoreWalConfig::default().validate());
+        for wait in [Duration::ZERO, Duration::from_millis(100), Duration::MAX] {
+            let cfg = ObjectStoreWalConfig {
+                durable_batch_wait: Some(wait),
+                ..Default::default()
+            };
+            assert_eq!("durable_batch_wait", cfg.validate().unwrap_err().field);
+        }
+        let cfg = ObjectStoreWalConfig {
+            durable_batch_wait: Some(Duration::from_micros(6250)),
+            ..Default::default()
+        };
+        assert_eq!(Ok(()), cfg.validate());
         let config = ObjectStoreWalConfig {
             flush_interval: MIN_FLUSH_INTERVAL,
             ..Default::default()

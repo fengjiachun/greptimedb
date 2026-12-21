@@ -472,10 +472,16 @@ overwrite_entry_start_id = false
 
 ## The interval of flushing buffered entries to the object store, at least `10ms`, defaults to `100ms`.
 ## A non-empty batch seals on the next tick or as soon as it reaches `max_batch_bytes`.
-## In `durable` mode, a free upload slot and fewer than four outstanding batches allow sealing one sixteenth of the interval after the first append. Earlier sealing can lower acknowledgement latency and increase object requests.
 ## In `enqueued` mode, backlog thresholds can seal earlier and delay admission. An admitted append does not wait for the batch to seal.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ flush_interval = "100ms"
+
+## Optional time from the first append before a durable batch can seal early when an upload slot is free.
+## A shorter wait can reduce acknowledgement latency and increase object requests. Omit it to disable early sealing.
+## Choose a positive duration shorter than `flush_interval`. Size and periodic triggers still apply.
+## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
+## @toml2docs:none-default
+#+ durable_batch_wait = "25ms"
 
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).

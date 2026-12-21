@@ -494,6 +494,7 @@ impl ObjectStoreLogStore {
             deletes: FuturesUnordered::new(),
             failed_deletes: HashSet::new(),
             flush_interval: config.flush_interval,
+            durable_batch_wait: config.durable_batch_wait,
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_tx,
             #[cfg(any(test, feature = "testing"))]
@@ -1920,6 +1921,7 @@ struct Actor {
     /// Deletes that failed since the last collection started.
     failed_deletes: HashSet<u64>,
     flush_interval: Duration,
+    durable_batch_wait: Option<Duration>,
     #[cfg(any(test, feature = "testing"))]
     admitted_appends: watch::Sender<usize>,
     #[cfg(any(test, feature = "testing"))]
@@ -2036,9 +2038,8 @@ impl Actor {
         {
             return None;
         }
-        let first = self.open_batch.first_admitted_at()?;
-        let window = self.flush_interval / (MAX_IN_FLIGHT_CREATES as u32).pow(2);
-        first.checked_add(window)
+        let wait = self.durable_batch_wait?;
+        self.open_batch.first_admitted_at()?.checked_add(wait)
     }
 
     fn publish_queue(&mut self) {
@@ -7749,9 +7750,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_durable_batch_wait_starts_at_the_first_append() {
+        let _serialized = SERIALIZED.lock().await;
+        for (mode, configured, expected) in [
+            ("durable", false, None),
+            ("durable", true, Some(Duration::from_secs(7))),
+            ("enqueued", true, None),
+        ] {
+            let mut input = serde_json::json!({"ack_mode": mode, "flush_interval": "60s"});
+            if configured {
+                input["durable_batch_wait"] = serde_json::json!("7s");
+            }
+            let cfg = serde_json::from_value(input).unwrap();
+            let store = open(memory_store(), &cfg).await;
+            let first = submit(&store, region(1), "a1").await;
+            store.wait_for_admitted_appends(1).await.unwrap();
+            let admitted =
+                inspect_actor(&store, |a| a.open_batch.first_admitted_at().unwrap()).await;
+            let second = submit(&store, region(1), "a2").await;
+            store.wait_for_admitted_appends(2).await.unwrap();
+            let deadline = inspect_actor(&store, |a| a.durable_seal_at()).await;
+            assert_eq!(expected, deadline.map(|at| at.duration_since(admitted)));
+            store.seal_open_batch().await.unwrap();
+            assert_eq!(id(1, 1), first.await.unwrap().last_entry_ids[&region(1)]);
+            assert_eq!(id(1, 2), second.await.unwrap().last_entry_ids[&region(1)]);
+            store.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn test_durable_seals_into_spare_slots() {
         let _serialized = SERIALIZED.lock().await;
-        let cfg = config(Duration::from_secs(8), u64::MAX);
+        let cfg = ObjectStoreWalConfig {
+            durable_batch_wait: Some(Duration::from_millis(500)),
+            ..config(Duration::from_secs(8), u64::MAX)
+        };
         let store = open(memory_store(), &cfg).await;
         store.hold_creates();
         let mut tickets = Vec::new();
