@@ -149,6 +149,10 @@ impl OpenBatch {
         self.positions.contains_key(&region_id)
     }
 
+    pub(crate) fn region_count(&self) -> usize {
+        self.positions.len()
+    }
+
     /// Returns the estimated size of the admitted entries.
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.estimated_bytes

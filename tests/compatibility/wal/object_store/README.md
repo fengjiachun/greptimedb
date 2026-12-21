@@ -14,3 +14,19 @@ entry of the reserved region `u64::MAX` at the same position, the release record
 `(2, 1)` through `(2 << 20) | 1` and of region `(3, 0)` in full. A reader that predates
 release records decodes it as an ordinary version 1 object. 272 bytes, SHA-256
 `7e8de4d50142f3b48c97a24f20744ee9c0d56f843daf3a36d00ba9b465a5d4b5`.
+
+## `lz4_segment.wal`
+
+This version 2 research fixture has sequence 42 and epoch 5. Region 1 holds
+65,536 bytes of `Q` in an LZ4 block. Region 2 holds the plain bytes `two`.
+Both entries have id `(42 << 20) | 1`. The 518-byte object has SHA-256
+`03b79555564076c22e68f3ed488bfe55889fca4cd56e77c5dbfcc8458b9a079a`.
+
+Version 1 readers reject this object at open. Upgrade all readers before
+enabling this writer. For a downgrade, switch to a dual reader that writes
+version 1, flush all regions and verify collection of every version 2 object
+before starting any version 1 reader.
+
+```shell
+cargo nextest run -p log-store -E 'test(test_format_matches_lz4_segment_fixture)'
+```

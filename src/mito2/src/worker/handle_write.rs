@@ -27,12 +27,14 @@ use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::storage::RegionId;
+use tokio::sync::Semaphore;
 
 use crate::error::{
     Error, InvalidRequestSnafu, RegionLeaseExpiredSnafu, RegionNotFoundSnafu, RegionStateSnafu,
     RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
     WorkerStoppedSnafu,
 };
+use crate::memtable::bulk::part::BulkPart;
 use crate::metrics;
 use crate::metrics::{
     WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED,
@@ -120,12 +122,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Applies the writes at the front of the queue whose append has completed.
     async fn apply_ready_writes(&mut self) {
         while let Some(front) = self.inflight_writes.queue.front_mut() {
-            let result = match front.ticket.as_mut() {
-                None => None,
-                Some(ticket) => match ticket.as_mut().now_or_never() {
-                    Some(result) => Some(result),
-                    None => break,
-                },
+            let Some(result) = front.wait_result().now_or_never() else {
+                break;
             };
             let write = self.inflight_writes.queue.pop_front().unwrap();
             self.apply_write(write, result).await;
@@ -906,8 +904,58 @@ struct InFlightWrite {
     ticket: Option<WalTicket>,
     submitted_at: Instant,
     worker_id: WorkerId,
-    charge: Charge,
+    charge: Arc<Charge>,
+    preparation: Option<common_runtime::JoinHandle<PreparedBatch>>,
     batches: IntGauge,
+}
+
+type PreparedBatch = Vec<(RegionId, Vec<Result<BulkPart>>)>;
+
+impl InFlightWrite {
+    /// Try one private conversion per worker. If the slot is occupied the
+    /// regular post-WAL path retains the rows. Never queue work for a slot.
+    fn prepare(&mut self, slots: &Arc<Semaphore>) {
+        if self.ticket.is_none() {
+            return;
+        }
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            return;
+        };
+        let jobs: Vec<_> = self
+            .region_ctxs
+            .iter_mut()
+            .filter_map(|(&id, ctx)| ctx.take_part_builder().map(|build| (id, build)))
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        // A stopped worker drops the handle. Keep the bytes charged and the
+        // slot occupied until the last row in the blocking task is released.
+        let charge = self.charge.clone();
+        self.preparation = Some(common_runtime::spawn_blocking_global(move || {
+            let _guard = (permit, charge);
+            jobs.into_iter().map(|(id, build)| (id, build())).collect()
+        }));
+    }
+
+    /// The select loop may cancel this wait at any suspension point. Borrow
+    /// both handles and consume each result before polling the next one.
+    async fn wait_result(&mut self) -> Option<Result<AppendBatchResponse>> {
+        if let Some(job) = &mut self.preparation {
+            let parts = job.await.expect("private part builder failed");
+            self.preparation = None;
+            for (id, values) in parts {
+                self.region_ctxs
+                    .get_mut(&id)
+                    .expect("region in this batch")
+                    .finish_parts(values);
+            }
+        }
+        match self.ticket.as_mut() {
+            None => None,
+            Some(ticket) => Some(ticket.as_mut().await),
+        }
+    }
 }
 
 impl Drop for InFlightWrite {
@@ -960,6 +1008,7 @@ impl Drop for Charge {
 /// Writes in flight of a worker, in submission order. Only the worker reads and writes them.
 pub(crate) struct InFlightWrites {
     queue: VecDeque<InFlightWrite>,
+    preparation_slot: Arc<Semaphore>,
     worker_id: WorkerId,
     /// Estimated size of the writes in flight in all workers of the engine.
     engine_bytes: Arc<AtomicUsize>,
@@ -981,6 +1030,7 @@ impl InFlightWrites {
             engine_bytes,
             batches,
             retry_stalled: false,
+            preparation_slot: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -1002,14 +1052,19 @@ impl InFlightWrites {
         charge: Charge,
     ) {
         self.batches.inc();
-        self.queue.push_back(InFlightWrite {
+        let mut write = InFlightWrite {
             region_ctxs,
             ticket,
             submitted_at,
             worker_id: self.worker_id,
-            charge,
+            charge: Arc::new(charge),
+            preparation: None,
             batches: self.batches.clone(),
-        });
+        };
+
+        write.prepare(&self.preparation_slot);
+
+        self.queue.push_back(write);
     }
 
     /// Waits for the append of the front write, and stays pending while the queue is empty.
@@ -1017,10 +1072,7 @@ impl InFlightWrites {
     pub(crate) async fn wait_front(&mut self) -> Option<Result<AppendBatchResponse>> {
         match self.queue.front_mut() {
             None => std::future::pending().await,
-            Some(write) => match write.ticket.as_mut() {
-                None => None,
-                Some(ticket) => Some(ticket.as_mut().await),
-            },
+            Some(write) => write.wait_result().await,
         }
     }
 }
@@ -1509,10 +1561,24 @@ pub(crate) mod tests {
         skip_wal: bool,
     ) -> (RegionWriteCtx, oneshot::Receiver<Result<AffectedRows>>) {
         let version_control = Arc::new(VersionControlBuilder::new().build());
-        let mut ctx = RegionWriteCtx::new(
+        ctx_with_provider(
             region_id,
             &version_control,
             Provider::raft_engine_provider(region_id.as_u64()),
+            skip_wal,
+        )
+    }
+
+    fn ctx_with_provider(
+        region_id: RegionId,
+        version_control: &crate::region::version::VersionControlRef,
+        provider: Provider,
+        skip_wal: bool,
+    ) -> (RegionWriteCtx, oneshot::Receiver<Result<AffectedRows>>) {
+        let mut ctx = RegionWriteCtx::new(
+            region_id,
+            version_control,
+            provider,
             None,
             WriteSource::Request,
         );
@@ -1783,6 +1849,158 @@ pub(crate) mod tests {
             Submitted::Failed
         ));
         check_wal_failure(region_ctxs, rx, version_control).await;
+    }
+
+    #[tokio::test]
+    async fn test_object_wal_releases_rows_before_install() {
+        use crate::memtable::bulk::BulkMemtableBuilder;
+        use crate::test_util::version_util::write_rows_to_version;
+
+        let id = RegionId::new(1, 1);
+        let os = Provider::object_store_provider(id, "wal".to_string());
+        let raft = Provider::raft_engine_provider(id.as_u64());
+        for (provider, fail, retained) in [(os.clone(), false, 0), (os, true, 0), (raft, false, 1)]
+        {
+            let vc = Arc::new(
+                VersionControlBuilder::new()
+                    .set_memtable_builder(Arc::new(BulkMemtableBuilder::default()))
+                    .build(),
+            );
+            let (ctx, mut rx) = ctx_with_provider(id, &vc, provider, false);
+            let mut contexts = HashMap::from([(id, ctx)]);
+            let (tx, pending) = oneshot::channel();
+            let wal = Wal::new(Arc::new(MockLogStore {
+                pending_ticket: std::sync::Mutex::new(Some(pending)),
+                ..Default::default()
+            }));
+            let ticket = submit_ticket(&wal, &mut contexts).await;
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let mut writes = InFlightWrites::new(
+                7,
+                bytes.clone(),
+                IntGauge::new("test_wait_depth", "test").unwrap(),
+            );
+            writes.push_back(
+                contexts,
+                Some(ticket),
+                Instant::now(),
+                Charge::new(Vec::new(), bytes),
+            );
+            assert!(writes.wait_front().now_or_never().is_none());
+            assert_eq!(
+                retained,
+                writes.queue.front().unwrap().region_ctxs[&id].buffered_rows()
+            );
+            assert!(rx.try_recv().is_err());
+            assert_eq!(0, vc.committed_sequence());
+            let old = vc.current().version;
+            assert!(old.memtables.is_empty());
+            if fail {
+                tx.send(IllegalStateSnafu {}.fail()).unwrap();
+                let result = writes.wait_front().await.unwrap();
+                let mut write = writes.queue.pop_front().unwrap();
+                let mut contexts = std::mem::take(&mut write.region_ctxs);
+                assert!(!complete_wal(result, &mut contexts));
+                assert!(rx.await.unwrap().is_err());
+                assert!(old.memtables.is_empty());
+                assert_eq!(0, vc.committed_sequence());
+                continue;
+            }
+
+            // Freeze a different write while this one waits for its object.
+            write_rows_to_version(&old, "prior", 0, 1);
+            vc.freeze_mutable().unwrap();
+            assert!(vc.current().version.memtables.mutable.is_empty());
+            tx.send(Ok(AppendBatchResponse {
+                last_entry_ids: HashMap::from([(id, 42)]),
+            }))
+            .unwrap();
+            let result = writes.wait_front().await.unwrap();
+            let mut write = writes.queue.pop_front().unwrap();
+            let mut contexts = std::mem::take(&mut write.region_ctxs);
+            assert!(complete_wal(result, &mut contexts));
+            let mut ctx = contexts.remove(&id).unwrap();
+            ctx.refresh_version();
+            ctx.write_memtables().await;
+            drop(ctx);
+            assert_eq!(1, rx.await.unwrap().unwrap());
+            assert_eq!(1, old.memtables.num_rows());
+            assert_eq!(2, vc.current().version.memtables.num_rows());
+            assert_eq!(1, vc.committed_sequence());
+            assert_eq!(42, vc.current().last_entry_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_object_wal_busy_converter_preserves_charge_on_stop() {
+        use crate::memtable::bulk::BulkMemtableBuilder;
+
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let batches = IntGauge::new("test_prepare_depth", "test").unwrap();
+        let mut writes = InFlightWrites::new(7, bytes.clone(), batches.clone());
+        let id = RegionId::new(1, 1);
+        let vc = Arc::new(
+            VersionControlBuilder::new()
+                .set_memtable_builder(Arc::new(BulkMemtableBuilder::default()))
+                .build(),
+        );
+        let mut barrier =
+            crate::region_write_ctx::test_hooks::arm_bulk_install_barrier(id, vc.clone());
+        let mut pending = Vec::new();
+        for retained in [0, 1] {
+            let provider = Provider::object_store_provider(id, "wal".to_string());
+            let (ctx, rx) = ctx_with_provider(id, &vc, provider, false);
+            let mut contexts = HashMap::from([(id, ctx)]);
+            let (tx, wait) = oneshot::channel();
+            let wal = Wal::new(Arc::new(MockLogStore {
+                pending_ticket: std::sync::Mutex::new(Some(wait)),
+                ..Default::default()
+            }));
+            let ticket = submit_ticket(&wal, &mut contexts).await;
+            writes.push_back(
+                contexts,
+                Some(ticket),
+                Instant::now(),
+                Charge::new(Vec::new(), bytes.clone()),
+            );
+            pending.push((tx, rx));
+            let last = writes.queue.back().unwrap();
+            assert_eq!(retained, last.region_ctxs[&id].buffered_rows());
+            if retained == 0 {
+                tokio::time::timeout(Duration::from_secs(5), barrier.wait_until_reached())
+                    .await
+                    .unwrap();
+            }
+            assert!(writes.wait_front().now_or_never().is_none());
+        }
+        assert_eq!(2, batches.get());
+        assert_eq!(0, vc.committed_sequence());
+
+        let (tx, mut first_rx) = pending.remove(0);
+        tx.send(Ok(AppendBatchResponse {
+            last_entry_ids: HashMap::from([(id, 42)]),
+        }))
+        .unwrap();
+        assert!(writes.wait_front().now_or_never().is_none());
+        assert!(first_rx.try_recv().is_err());
+        drop(writes);
+        assert!(first_rx.try_recv().unwrap().is_err());
+        assert_eq!(0, batches.get());
+        for (_tx, mut rx) in pending {
+            assert!(rx.try_recv().unwrap().is_err());
+        }
+        // Only the first write's Charge and the test still own engine_bytes.
+        assert_eq!(2, Arc::strong_count(&bytes));
+        barrier.release();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&bytes) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(0, vc.committed_sequence());
+        assert!(vc.current().version.memtables.is_empty());
     }
 
     #[tokio::test]

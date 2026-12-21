@@ -384,13 +384,17 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// Counter of appends the object store logstore rejected while its
-    /// backlog is refused, see the gauge above. They take no entry id and
-    /// fail with a retryable error. Releases of dropped regions failed in
-    /// that state count too; their records wait for the next object.
+    /// Input buffers reserved by durable appends until completion or rollback.
+    pub static ref METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_pending_append_bytes",
+        "object store logstore bytes reserved for durable appends",
+    )
+    .unwrap();
+    /// Counter of appends rejected before admission, including releases
+    /// rejected while the object store refuses an enqueued backlog.
     pub static ref METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL: IntCounter = register_int_counter!(
         "greptime_logstore_object_store_wal_rejected_appends_total",
-        "object store logstore appends rejected while the object store refuses the backlog total",
+        "object store logstore appends rejected before admission total",
     )
     .unwrap();
 }

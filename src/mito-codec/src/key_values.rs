@@ -14,7 +14,10 @@
 
 use std::collections::HashMap;
 
-use api::v1::{ColumnSchema, Mutation, OpType, Row, Rows};
+use api::v1::{ColumnSchema, Mutation, OpType, Row, Rows, json_value, value::ValueData};
+use arrow_schema::extension::ExtensionType;
+use datatypes::extension::json::Json2ExtensionType;
+use datatypes::json::value::JsonVariantRef;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::ValueRef;
 use memcomparable::Deserializer;
@@ -163,7 +166,10 @@ impl KeyValue<'_> {
         self.helper.indices[..self.helper.num_primary_key_column]
             .iter()
             .map(|idx| match idx {
-                Some(i) => decode_validated_value(&self.row.values[*i], &self.schema[*i]),
+                Some(source) => decode_validated_value(
+                    &self.row.values[source.index],
+                    &self.schema[source.index],
+                ),
                 None => ValueRef::Null,
             })
     }
@@ -173,7 +179,16 @@ impl KeyValue<'_> {
         self.helper.indices[self.helper.num_primary_key_column + 1..]
             .iter()
             .map(|idx| match idx {
-                Some(i) => decode_validated_value(&self.row.values[*i], &self.schema[*i]),
+                Some(source) => {
+                    let value = &self.row.values[source.index];
+                    if source.defer_json_type
+                        && let Some(ValueData::JsonValue(json)) = &value.value_data
+                        && let Some(variant) = borrow_json(json)
+                    {
+                        return ValueRef::Json(Box::new(variant.into()));
+                    }
+                    decode_validated_value(value, &self.schema[source.index])
+                }
                 None => ValueRef::Null,
             })
     }
@@ -181,7 +196,9 @@ impl KeyValue<'_> {
     /// Get timestamp.
     pub fn timestamp(&self) -> ValueRef<'_> {
         // Timestamp is primitive, we clone it.
-        let index = self.helper.indices[self.helper.num_primary_key_column].unwrap();
+        let index = self.helper.indices[self.helper.num_primary_key_column]
+            .unwrap()
+            .index;
         decode_validated_value(&self.row.values[index], &self.schema[index])
     }
 
@@ -213,9 +230,53 @@ impl KeyValue<'_> {
 /// built from a bulk part (`BulkPart::to_mutation`) take each column type, with its extension, from
 /// the region and each value from an array of that type.
 fn decode_validated_value<'a>(value: &'a api::v1::Value, column: &'a ColumnSchema) -> ValueRef<'a> {
+    #[cfg(test)]
+    if matches!(
+        value.value_data,
+        Some(api::v1::value::ValueData::JsonValue(_))
+    ) {
+        tests::EAGER_JSON_DECODES.set(tests::EAGER_JSON_DECODES.get() + 1);
+    }
     api::helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref()).expect(
         "values are validated by WriteRequest::new or WAL replay, or come from a region-typed bulk part",
     )
+}
+
+/// Auto-expanding vectors consume only the variant. Preserve the protobuf
+/// decoder's Null type for an empty object at any depth by falling back to it.
+fn borrow_json(value: &api::v1::JsonValue) -> Option<JsonVariantRef<'_>> {
+    use json_value::Value;
+
+    Some(match &value.value {
+        None => JsonVariantRef::Null,
+        Some(Value::Str(s)) => s.as_str().into(),
+        Some(Value::Int(n)) => (*n).into(),
+        Some(Value::Uint(n)) => (*n).into(),
+        Some(Value::Float(n)) => (*n).into(),
+        Some(Value::Boolean(b)) => (*b).into(),
+        Some(Value::Variant(v)) => JsonVariantRef::Variant(v),
+        Some(Value::Array(a)) => {
+            JsonVariantRef::Array(a.items.iter().map(borrow_json).collect::<Option<_>>()?)
+        }
+        Some(Value::Object(object)) => {
+            let mut fields = Vec::with_capacity(object.entries.len());
+            for entry in &object.entries {
+                if let Some(v) = &entry.value {
+                    fields.push((entry.key.as_str(), borrow_json(v)?));
+                }
+            }
+            if fields.is_empty() {
+                return None;
+            }
+            JsonVariantRef::Object(fields.into_iter().collect())
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColumnSource {
+    index: usize,
+    defer_json_type: bool,
 }
 
 /// Helper to read rows in key, value order for sparse data.
@@ -225,7 +286,7 @@ struct SparseReadRowHelper {
     ///
     /// `indices[..num_primary_key_column]` are primary key columns, `indices[num_primary_key_column]`
     /// is the timestamp column and remainings are field columns.
-    indices: Vec<Option<usize>>,
+    indices: Vec<Option<ColumnSource>>,
     /// Number of primary key columns.
     num_primary_key_column: usize,
 }
@@ -242,7 +303,24 @@ impl SparseReadRowHelper {
     ) -> SparseReadRowHelper {
         let order = read_order(metadata, rows, primary_key_encoding);
         SparseReadRowHelper {
-            indices: order.columns.into_iter().map(|(index, _)| index).collect(),
+            indices: order
+                .columns
+                .into_iter()
+                .map(|(index, column)| {
+                    let index = index?;
+                    let defer_json_type = column.is_some_and(|column| {
+                        let schema = &column.column_schema;
+                        schema.data_type.is_json2()
+                            && matches!(schema.extension_type::<Json2ExtensionType>(), Ok(Some(ext))
+                            if ext.metadata().is_version_2()
+                            && ext.metadata().json_settings().max_auto_expanded_paths() != Some(0))
+                    });
+                    Some(ColumnSource {
+                        index,
+                        defer_json_type,
+                    })
+                })
+                .collect(),
             num_primary_key_column: order.num_primary_key_column,
         }
     }
@@ -347,6 +425,88 @@ mod tests {
 
     const TS_NAME: &str = "ts";
     const START_SEQ: SequenceNumber = 100;
+
+    thread_local! {
+        pub(super) static EAGER_JSON_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn test_defer_json_type_for_auto_expanding_fields() {
+        use std::sync::Arc;
+
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::json::JsonSettings;
+        use datatypes::types::json_type::JsonNativeType;
+        use store_api::metadata::RegionMetadataBuilder;
+        use v1::json_value::Value;
+        use v1::{JsonList, JsonObject, JsonValue, json_object::Entry};
+
+        let json = |v| JsonValue { value: Some(v) };
+        let object = |entries| json(Value::Object(JsonObject { entries }));
+        let entry = |key: &str, value| Entry {
+            key: key.into(),
+            value,
+        };
+        let nested = |item| {
+            object(vec![entry(
+                "a",
+                Some(json(Value::Array(JsonList { items: vec![item] }))),
+            )])
+        };
+        let payloads = [
+            object(vec![
+                entry("a", Some(json(Value::Int(1)))),
+                entry("a", Some(json(Value::Str("last".into())))),
+                entry("z", None),
+                entry(
+                    "b",
+                    Some(json(Value::Array(JsonList {
+                        items: vec![
+                            JsonValue::default(),
+                            json(Value::Uint(u64::MAX)),
+                            json(Value::Boolean(true)),
+                            json(Value::Float(-2.0)),
+                            json(Value::Variant(vec![1, 2, 3])),
+                        ],
+                    }))),
+                ),
+            ]),
+            nested(json(Value::Int(i64::MIN))),
+            object(vec![]),
+            nested(object(vec![entry("missing", None)])),
+        ];
+        let mut mutation = new_mutation(&["v0", TS_NAME], payloads.len());
+        let rows = mutation.rows.as_mut().unwrap();
+        rows.schema[0].datatype = ColumnDataType::Json as i32;
+        for (row, payload) in rows.rows.iter_mut().zip(payloads) {
+            row.values[0].value_data = Some(v1::value::ValueData::JsonValue(payload));
+        }
+        for (meta, expected) in [
+            (JsonMetadata::new(JsonSettings::new_v2()), 2),
+            (
+                JsonMetadata::new(JsonSettings::try_new(vec![], Some(0)).unwrap()),
+                4,
+            ),
+            (JsonMetadata::new_v1(JsonSettings::default()), 4),
+        ] {
+            let mut region = new_region_metadata(0, 1);
+            let col = &mut region.column_metadatas[1].column_schema;
+            col.data_type = ConcreteDataType::json2(JsonNativeType::object());
+            col.with_extension_type(&Json2ExtensionType::new(Arc::new(meta)));
+            let region = RegionMetadataBuilder::from_existing(region)
+                .build()
+                .unwrap();
+            let keys = KeyValues::new(&region, mutation.clone()).unwrap();
+            EAGER_JSON_DECODES.set(0);
+            for (row, key) in mutation.rows.as_ref().unwrap().rows.iter().zip(keys.iter()) {
+                let eager = api::helper::pb_value_to_value_ref(&row.values[0], None).unwrap();
+                let actual = key.fields().next().unwrap();
+                assert_eq!(actual, eager);
+                assert_eq!(actual.data_type(), eager.data_type());
+            }
+            assert_eq!(EAGER_JSON_DECODES.get(), expected);
+        }
+    }
 
     /// Creates a region: `ts, k0, k1, ..., v0, v1, ...`
     fn new_region_metadata(num_tags: usize, num_fields: usize) -> RegionMetadata {

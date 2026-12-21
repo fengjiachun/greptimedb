@@ -471,8 +471,9 @@ overwrite_entry_start_id = false
 #+ prefix = "wal"
 
 ## The interval of flushing buffered entries to the object store, at least `10ms`, defaults to `100ms`.
-## Each non-empty timer-triggered flush creates one object, and a batch that reaches `max_batch_bytes` is flushed immediately, so the batch seals on size only when the admitted bytes reach `max_batch_bytes` before the next timer tick; otherwise it seals on the timer, whatever the load.
-## When writes are sparse, a shorter interval lowers the acknowledgement latency of `durable` appends and raises the number of object requests: timer-triggered sealing creates at most one object per interval per node, and in `enqueued` mode the backlog thresholds can seal earlier. An `enqueued` append does not wait for its batch to seal once it is admitted, but the backlog thresholds can delay admission.
+## A non-empty batch seals on the next tick or as soon as it reaches `max_batch_bytes`.
+## In `durable` mode, a free upload slot and fewer than four outstanding batches allow sealing one sixteenth of the interval after the first append. Earlier sealing can lower acknowledgement latency and increase object requests.
+## In `enqueued` mode, backlog thresholds can seal earlier and delay admission. An admitted append does not wait for the batch to seal.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ flush_interval = "100ms"
 

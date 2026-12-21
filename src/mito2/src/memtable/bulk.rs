@@ -2546,6 +2546,33 @@ mod tests {
     }
 
     #[test]
+    fn test_bulk_part_releases_unused_json_view_capacity() -> WhateverResult<()> {
+        let metadata = mock_metadata_with_json2(JsonSettings::new_v2());
+        let text = "x".repeat(128);
+        let part = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![2000, 1000],
+            vec![json!({"nested": {"text": text}}), json!({"id": 17})],
+            100,
+        )?;
+
+        let column = part.batch.column(0);
+        let bytes = column.get_buffer_memory_size();
+        // Two short rows should not retain the builder's 16 KiB view block.
+        assert!(bytes < 4096, "{bytes} bytes retained");
+        let json = datatypes::vectors::json::array::JsonArray::from(column);
+        let schema = part.batch.schema();
+        let restored = json.project_to_v2(schema.field(0), &ArrowDataType::Binary)?;
+        let restored = datatypes::vectors::json::array::JsonArray::from(&restored);
+        assert_eq!(json!({"id": 17}), restored.try_get_value(0)?);
+        assert_eq!(
+            json!({"nested": {"text": text}}),
+            restored.try_get_value(1)?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_bulk_part_converter_uses_json2_v2_layout() -> WhateverResult<()> {
         let settings = JsonSettings::try_new(
             vec![JsonTypeHint {

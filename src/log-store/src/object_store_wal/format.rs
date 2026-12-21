@@ -27,6 +27,11 @@ use crate::error::{CorruptedWalObjectSnafu, Result};
 const HEADER_MAGIC: &[u8; 8] = b"GTWALOBJ";
 const TRAILER_MAGIC: &[u8; 8] = b"GTWALTRL";
 const FORMAT_VERSION: u16 = 1;
+// A v1 reader must reject the entire object at open, even when it skips
+// corrupt data segments. Only objects containing an LZ4 block use v2.
+const BLOCK_VERSION: u16 = 2;
+const MIN_BLOCK_LEN: usize = 8 * 1024;
+const MAX_BLOCK_LEN: usize = 16 * 1024 * 1024;
 /// Predecessor sequence recorded for an object that starts a chain. Object
 /// sequences stay below `OBJECT_SEQ_LIMIT`, so it never names an object.
 const NO_PREDECESSOR: u64 = u64::MAX;
@@ -149,8 +154,8 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
         );
     }
 
-    let mut output = BytesMut::new();
-    encode_header(&header, &mut output);
+    let mut output = BytesMut::zeroed(HEADER_LEN);
+    let mut version = FORMAT_VERSION;
 
     let mut directory = Vec::with_capacity(grouped.len());
     for (region_id, records) in grouped {
@@ -166,6 +171,9 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
             output.put_slice(&record.payload);
         }
 
+        if region_id != RELEASE_REGION_ID && compress_segment(&mut output, segment_start) {
+            version = BLOCK_VERSION;
+        }
         let segment = &output[segment_start..];
         directory.push(FooterEntry {
             region_id,
@@ -178,6 +186,7 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
         });
     }
 
+    encode_header(&header, version, &mut output[..HEADER_LEN]);
     let footer_offset = to_u64(output.len(), "footer offset")?;
     let footer_start = output.len();
     encode_footer(&directory, &mut output)?;
@@ -194,11 +203,40 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
     };
     encode_trailer(trailer, &mut output);
 
+    // Truncating a segment keeps its original allocation alive. Do not
+    // retain a mostly empty buffer while the upload waits for a slot.
+    let bytes = if version == BLOCK_VERSION && output.capacity() / 2 > output.len() {
+        Bytes::copy_from_slice(&output)
+    } else {
+        output.freeze()
+    };
     Ok(EncodedObject {
-        bytes: output.freeze(),
+        bytes,
         footer: directory,
         trailer,
     })
+}
+
+/// A zero entry count cannot occur in a v1 segment. It introduces a block
+/// with the raw length and checksum followed by the compressed v1 segment.
+/// Footer offsets and CRCs always describe the bytes stored in the object.
+fn compress_segment(output: &mut BytesMut, start: usize) -> bool {
+    let segment = &output[start..];
+    let length = segment.len();
+    if !(MIN_BLOCK_LEN..=MAX_BLOCK_LEN).contains(&length) {
+        return false;
+    }
+    let block = lz4_flex::block::compress(segment);
+    if block.len() + SEGMENT_HEADER_LEN + 8 > length * 85 / 100 {
+        return false;
+    }
+    let checksum = crc32fast::hash(segment);
+    output.truncate(start + 8);
+    output.put_u32(0);
+    output.put_u32(length as u32);
+    output.put_u32(checksum);
+    output.put_slice(&block);
+    true
 }
 
 /// Returns the length of the object whose footer is `footer`, derived from the
@@ -230,10 +268,10 @@ pub(crate) fn decode_header(bytes: &[u8]) -> Result<Header> {
     );
     let version = reader.u16("header")?;
     ensure!(
-        version == FORMAT_VERSION,
+        matches!(version, FORMAT_VERSION | BLOCK_VERSION),
         CorruptedWalObjectSnafu {
             reason: format!(
-                "unsupported format version {version}, expected version {FORMAT_VERSION}"
+                "unsupported format version {version}, expected version {FORMAT_VERSION} or {BLOCK_VERSION}"
             ),
         }
     );
@@ -419,6 +457,13 @@ pub(crate) fn decode_segment(bytes: &[u8], entry: &FooterEntry) -> Result<Vec<Re
         }
     );
 
+    let raw;
+    let bytes = if bytes.get(8..SEGMENT_HEADER_LEN) == Some(&[0; 4]) {
+        raw = decompress_segment(bytes, entry.region_id)?;
+        raw.as_slice()
+    } else {
+        bytes
+    };
     let mut reader = Reader::new(bytes);
     let region_id = RegionId::from_u64(reader.u64("segment")?);
     let count = reader.u32("segment")?;
@@ -482,6 +527,42 @@ pub(crate) fn decode_segment(bytes: &[u8], entry: &FooterEntry) -> Result<Vec<Re
         }
     );
     Ok(records)
+}
+
+fn decompress_segment(bytes: &[u8], expected: RegionId) -> Result<Vec<u8>> {
+    let mut reader = Reader::new(bytes);
+    let id = RegionId::from_u64(reader.u64("block")?);
+    ensure!(
+        id == expected && id != RELEASE_REGION_ID && reader.u32("block")? == 0,
+        CorruptedWalObjectSnafu {
+            reason: format!("invalid block header for region {expected}"),
+        }
+    );
+    let len = reader.u32("block")? as usize;
+    let checksum = reader.u32("block")?;
+    let block = reader.take(reader.remaining_len(), "block")?;
+    ensure!(
+        (MIN_BLOCK_LEN..=MAX_BLOCK_LEN).contains(&len) && len <= block.len().saturating_mul(256),
+        CorruptedWalObjectSnafu {
+            reason: format!("invalid decoded block length {len}"),
+        }
+    );
+    let mut raw = vec![0; len];
+    let decoded = lz4_flex::block::decompress_into(block, &mut raw);
+    ensure!(
+        matches!(decoded, Ok(n) if n == len),
+        CorruptedWalObjectSnafu {
+            reason: format!("invalid LZ4 block of region {expected}, expected {len} bytes"),
+        }
+    );
+    let actual = crc32fast::hash(&raw);
+    ensure!(
+        checksum == actual,
+        CorruptedWalObjectSnafu {
+            reason: checksum_mismatch("decoded block", checksum, actual),
+        }
+    );
+    Ok(raw)
 }
 
 /// Encodes release records, ordered by region and at most one per region, as
@@ -642,10 +723,11 @@ pub(crate) fn decode_object(bytes: &[u8]) -> Result<DecodedObject> {
     })
 }
 
-fn encode_header(header: &Header, output: &mut BytesMut) {
-    let start = output.len();
+fn encode_header(header: &Header, version: u16, bytes: &mut [u8]) {
+    let (fields, mut checksum) = bytes.split_at_mut(HEADER_LEN - 4);
+    let mut output = &mut *fields;
     output.put_slice(HEADER_MAGIC);
-    output.put_u16(FORMAT_VERSION);
+    output.put_u16(version);
     output.put_u64(header.object_seq);
     output.put_u64(header.epoch);
     let prev = header.prev.unwrap_or(ChainLink {
@@ -655,7 +737,7 @@ fn encode_header(header: &Header, output: &mut BytesMut) {
     output.put_u64(prev.object_seq);
     output.put_u64(prev.epoch);
     output.put_u64(header.reclaim_boundary);
-    output.put_u32(crc32fast::hash(&output[start..]));
+    checksum.put_u32(crc32fast::hash(fields));
 }
 
 fn encode_footer(directory: &[FooterEntry], output: &mut BytesMut) -> Result<()> {
@@ -857,8 +939,8 @@ mod tests {
         assert_corrupted(decode_object(&bad_magic), "invalid header magic");
 
         let mut bad_version = encoded.bytes.to_vec();
-        bad_version[8..10].copy_from_slice(&(FORMAT_VERSION + 1).to_be_bytes());
-        assert_corrupted(decode_object(&bad_version), "unsupported format version 2");
+        bad_version[8..10].copy_from_slice(&3u16.to_be_bytes());
+        assert_corrupted(decode_object(&bad_version), "unsupported format version 3");
 
         // Every field after the version is covered by the header checksum,
         // which recovery verifies without reading the whole object.
@@ -1146,6 +1228,80 @@ mod tests {
             assert_eq!(footer, encoded.footer);
             assert_eq!(trailer, encoded.trailer);
             assert_eq!(fixture.len() as u64, object_len(&encoded.footer));
+        }
+    }
+
+    #[test]
+    fn test_format_matches_lz4_segment_fixture() {
+        let fixture =
+            include_bytes!("../../../../tests/compatibility/wal/object_store/lz4_segment.wal");
+        let records = [Bytes::from(vec![b'Q'; 65536]), Bytes::from_static(b"two")]
+            .into_iter()
+            .enumerate()
+            .map(|(index, payload)| Record {
+                region_id: RegionId::from_u64(index as u64 + 1),
+                entry_id: (42 << 20) | 1,
+                payload,
+            })
+            .collect::<Vec<_>>();
+        let encoded = encode_object(header(), &records).unwrap();
+        assert_eq!([0, 2], encoded.bytes[8..10]);
+        assert_eq!(&fixture[..], encoded.bytes.as_ref());
+        let decoded = decode_object(fixture).unwrap();
+        assert_eq!(header(), decoded.header);
+        assert_eq!(records, decoded.records);
+        assert_eq!(fixture.len() as u64, object_len(&decoded.footer));
+
+        let mut entry = decoded.footer[0].clone();
+        let start = entry.segment_offset as usize;
+        let block = &fixture[start..start + entry.segment_len as usize];
+        assert_eq!(
+            vec![records[0].clone()],
+            decode_segment(block, &entry).unwrap()
+        );
+        // Bypass the outer CRC to exercise the decoded size and checksum.
+        let mut broken = block.to_vec();
+        broken[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        entry.segment_crc32 = crc32fast::hash(&broken);
+        assert_corrupted(
+            decode_segment(&broken, &entry),
+            "invalid decoded block length",
+        );
+        broken.copy_from_slice(block);
+        broken[16] ^= 1;
+        entry.segment_crc32 = crc32fast::hash(&broken);
+        assert_corrupted(
+            decode_segment(&broken, &entry),
+            "decoded block checksum mismatch",
+        );
+        let short = &block[..19];
+        entry.segment_len = short.len() as u64;
+        entry.segment_crc32 = crc32fast::hash(short);
+        assert_corrupted(decode_segment(short, &entry), "truncated block");
+    }
+
+    #[test]
+    fn test_format_lz4_limits_and_raw_fallback() {
+        use rand::rngs::StdRng;
+        use rand::{RngCore, SeedableRng};
+
+        let mut noisy = vec![0; 65_536];
+        StdRng::seed_from_u64(42).fill_bytes(&mut noisy);
+        for (payload, version) in [
+            (noisy, 1),
+            (vec![7; 8192 - 25], 1),
+            (vec![7; 8192 - 24], 2),
+            (vec![7; (16 << 20) - 24], 2),
+            (vec![7; (16 << 20) - 23], 1),
+        ] {
+            let record = Record {
+                payload: Bytes::from(payload),
+                region_id: RegionId::from_u64(1),
+                entry_id: 1,
+            };
+            let encoded = encode_object(header(), std::slice::from_ref(&record)).unwrap();
+            assert_eq!([0, version], encoded.bytes[8..10]);
+            assert_eq!(vec![record], decode_object(&encoded.bytes).unwrap().records);
         }
     }
 
