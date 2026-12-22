@@ -222,12 +222,19 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
 /// length and checksum of the v1 segment, then an LZ4 block for each
 /// [`BLOCK_LEN`] bytes of it, preceded by the stored length of the block.
 /// Footer offsets and CRCs always describe the bytes stored in the object.
+/// Measurement only: whether `OSWAL_PEAK_MASK` turns a prototype on.
+pub fn peak_toggle(name: char) -> bool {
+    static MASK: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| std::env::var("OSWAL_PEAK_MASK").unwrap_or_default());
+    MASK.contains(name)
+}
+
 fn compress_segment(output: &mut BytesMut, start: usize) -> bool {
     let segment = &output[start..];
     let Ok(length) = u32::try_from(segment.len()) else {
         return false;
     };
-    if segment.len() < MIN_COMPRESSED_LEN {
+    if segment.len() < MIN_COMPRESSED_LEN || (segment.len() > 16 << 20 && !peak_toggle('k')) {
         return false;
     }
     let mut blocks = Vec::new();

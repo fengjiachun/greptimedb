@@ -937,7 +937,15 @@ impl InFlightWrite {
         // slot occupied until the last row in the blocking task is released.
         let guard = Arc::new((permit, self.charge.clone()));
         let num_mutations: usize = jobs.iter().map(|(_, (mutations, _))| mutations.len()).sum();
-        let chunk_size = num_mutations.div_ceil(common_stat::get_total_cpu_cores().max(1));
+        // Measurement only.
+        static PARALLEL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("OSWAL_PEAK_MASK").is_ok_and(|mask| mask.contains('p'))
+        });
+        let chunk_size = if *PARALLEL {
+            num_mutations.div_ceil(common_stat::get_total_cpu_cores().max(1))
+        } else {
+            num_mutations
+        };
         let mut tasks = Vec::new();
         for (id, (mutations, build)) in jobs {
             let mut mutations = mutations.into_iter().peekable();

@@ -2372,13 +2372,14 @@ impl Actor {
                 .build(),
             );
         }
-        self.sealed.push_back(SealedBatch {
+        let releases = records.clone();
+        let mut batch = SealedBatch {
             object_seq,
             reclaim_boundary: self.reclaim_boundary,
             unencoded: Some(Unencoded {
                 header,
                 entries,
-                releases: records.clone(),
+                releases,
             }),
             bytes: Bytes::new(),
             size,
@@ -2399,7 +2400,17 @@ impl Actor {
             #[cfg(any(test, feature = "testing"))]
             seal_waiters: Vec::new(),
             state: CreateState::Pending,
-        });
+        };
+        if !super::format::peak_toggle('e')
+            && let Some(raw) = batch.unencoded.take()
+        {
+            let encoded = encode_batch(raw.header, raw.entries, &raw.releases).unwrap();
+            METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.observe(encoded.bytes.len() as f64);
+            batch.size = encoded.bytes.len();
+            batch.bytes = encoded.bytes;
+            batch.footer = encoded.footer;
+        }
+        self.sealed.push_back(batch);
         // The open batch is sealed, so the deferred floors can move, and a
         // later batch carries their records.
         for (region_id, bound) in std::mem::take(&mut self.deferred_handoffs) {
