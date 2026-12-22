@@ -247,9 +247,12 @@ async fn test_writes_converted_into_one_part_keep_the_last_value() {
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let mut writes = vec![put_range(&engine, region_id, &schema, 0, 1)];
     assert_eq!(1, wait_paused(paused).await);
-    // The worker takes the queued writes as one batch, two of which write the same key and time.
-    for (i, (key, value)) in [("a", 1), ("b", 2), ("a", 3)].into_iter().enumerate() {
-        let rows = rows_of(&schema, build_rows_for_key(key, 7, 8, value));
+    // The worker takes the queued writes as one batch. They write two rows in turns, and every
+    // thread that converts them gets several.
+    let num_writes = (4 * common_stat::get_total_cpu_cores()).min(64);
+    for i in 0..num_writes {
+        let key = ["a", "b"][i % 2];
+        let rows = rows_of(&schema, build_rows_for_key(key, 7, 8, i));
         writes.push(put(&engine, region_id, rows, false));
         wait_until(|| worker.queued_requests() == i + 1).await;
     }
@@ -259,17 +262,23 @@ async fn test_writes_converted_into_one_part_keep_the_last_value() {
         assert_eq!(1, wait_written(write).await);
     }
 
-    assert_eq!(4, region.version_control.committed_sequence());
-    let expected = sorted_lines(
+    assert_eq!(
+        num_writes as u64 + 1,
+        region.version_control.committed_sequence()
+    );
+    let last = num_writes as f64 - 1.0;
+    let expected = sorted_lines(&format!(
         "\
 +-------+---------+---------------------+
 | tag_0 | field_0 | ts                  |
 +-------+---------+---------------------+
 | 0     | 0.0     | 1970-01-01T00:00:00 |
-| a     | 3.0     | 1970-01-01T00:00:07 |
-| b     | 2.0     | 1970-01-01T00:00:07 |
+| a     | {:<7?} | 1970-01-01T00:00:07 |
+| b     | {:<7?} | 1970-01-01T00:00:07 |
 +-------+---------+---------------------+",
-    );
+        last - 1.0,
+        last,
+    ));
     let written = scan_rows(&engine, region_id).await;
     assert_eq!(expected, sorted_lines(&written));
     reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
