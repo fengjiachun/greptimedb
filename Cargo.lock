@@ -1988,6 +1988,7 @@ dependencies = [
  "api",
  "async-trait",
  "auth",
+ "bytes",
  "cache",
  "catalog",
  "clap",
@@ -2035,6 +2036,8 @@ dependencies = [
  "mito-codec",
  "mito2",
  "moka",
+ "nix 0.30.1",
+ "num_cpus",
  "object-store",
  "object_store",
  "object_store_opendal",
@@ -2062,6 +2065,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "toml 0.8.23",
+ "tonic 0.14.2",
  "tracing-appender",
 ]
 
