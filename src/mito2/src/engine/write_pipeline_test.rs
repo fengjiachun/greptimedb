@@ -1141,6 +1141,47 @@ async fn test_write_counts_while_its_submission_waits() {
     wait_until(|| stats.inflight_write_bytes() == 0).await;
 }
 
+/// The writes of a batch count from the start, though the batch goes into several appends.
+#[tokio::test]
+async fn test_split_batch_counts_while_its_first_submission_waits() {
+    let mut env = TestEnv::with_prefix("pipeline-split-counts").await;
+    let log_store = Arc::new(MockLogStore::default());
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store.clone())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let stats = &region.region_stats;
+    let worker = engine.inner.workers.worker(region_id);
+
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    assert_eq!(
+        1,
+        wait_written(put_range(&engine, region_id, &schema, 0, 1)).await
+    );
+    wait_paused(paused).await;
+    let mut writes = Vec::new();
+    let mut size = 0;
+    for i in 1..4 {
+        let rows = build_rows_for_key(&i.to_string().repeat(5 << 20), i, i + 1, i);
+        size += estimated_size(rows.clone()) as usize;
+        writes.push(put(&engine, region_id, rows_of(&schema, rows), false));
+        wait_until(|| worker.queued_requests() == i).await;
+    }
+    let (release, held) = oneshot::channel();
+    *log_store.held_submit.lock().unwrap() = Some(held);
+    resume.send(()).unwrap();
+    wait_until(|| log_store.held_submit.lock().unwrap().is_none()).await;
+    assert_eq!(size, stats.inflight_write_bytes());
+
+    release.send(()).unwrap();
+    for write in writes {
+        assert_eq!(1, wait_written(write).await);
+    }
+    wait_until(|| stats.inflight_write_bytes() == 0).await;
+}
+
 /// The writes in flight of a region count toward the memtables staging regions may hold until
 /// the region leaves staging.
 #[tokio::test]
