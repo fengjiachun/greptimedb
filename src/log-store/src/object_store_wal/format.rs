@@ -565,11 +565,20 @@ fn decompress_segment(bytes: &[u8], expected: RegionId) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
+/// Returns the length of the payload [`encode_releases`] writes, zero without
+/// a release.
+pub(crate) fn encoded_releases_len(releases: &BTreeMap<RegionId, u64>) -> usize {
+    match releases.len() {
+        0 => 0,
+        count => 4 + count * 16,
+    }
+}
+
 /// Encodes release records, ordered by region and at most one per region, as
 /// the payload of the entry of [`RELEASE_REGION_ID`]: their count, then the
 /// region id and the entry id of each.
 pub(crate) fn encode_releases(releases: &BTreeMap<RegionId, u64>) -> Bytes {
-    let mut output = BytesMut::with_capacity(4 + releases.len() * 16);
+    let mut output = BytesMut::with_capacity(encoded_releases_len(releases));
     output.put_u32(releases.len() as u32);
     for (region_id, entry_id) in releases {
         output.put_u64(region_id.as_u64());

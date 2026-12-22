@@ -384,7 +384,8 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// Input buffers reserved by durable appends until completion or rollback.
+    /// Input buffers reserved by durable appends until they are answered and no
+    /// create holds them.
     pub static ref METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES: IntGauge = register_int_gauge!(
         "greptime_logstore_object_store_wal_pending_append_bytes",
         "object store logstore bytes reserved for durable appends",
