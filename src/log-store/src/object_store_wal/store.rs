@@ -792,10 +792,10 @@ impl ObjectStoreLogStore {
                 .ok()
                 .context(ObjectStoreWalStoppedSnafu)?;
             METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES.add(requested as i64);
-            Some(AppendCharge {
+            Some(Arc::new(AppendCharge {
                 _permit: permit,
                 requested,
-            })
+            }))
         } else {
             None
         };
@@ -1546,8 +1546,9 @@ fn buffer_bytes(entry: &Entry) -> usize {
     }
 }
 
-/// Travels with the actor's response so cancelling the caller's ticket
-/// cannot free space while the entries are still pending.
+/// Shared by the actor's response, so cancelling the caller's ticket cannot
+/// free space while the entries are still pending, and by the create that
+/// holds their buffers, which outlives the response when the batch fails.
 struct AppendCharge {
     _permit: OwnedSemaphorePermit,
     requested: usize,
@@ -1564,7 +1565,7 @@ impl Drop for AppendCharge {
 struct AppendResponse {
     sender: oneshot::Sender<Result<AppendBatchResponse>>,
     requested_at: Instant,
-    charge: Option<AppendCharge>,
+    charge: Option<Arc<AppendCharge>>,
 }
 
 impl AppendResponse {
@@ -1676,6 +1677,7 @@ struct Unencoded {
     header: Header,
     entries: Vec<Entry>,
     releases: BTreeMap<RegionId, EntryId>,
+    charges: Vec<Arc<AppendCharge>>,
 }
 
 /// A sealed batch that holds its object sequence and waits to be encoded,
@@ -2325,8 +2327,7 @@ impl Actor {
             return false;
         };
 
-        // An object with only release records holds the budget too.
-        let size = self.open_batch.estimated_bytes().max(1);
+        let entry_bytes = self.open_batch.estimated_bytes();
         let (entries, first_admitted_at) = self.open_batch.seal();
         let header = Header {
             object_seq,
@@ -2346,6 +2347,8 @@ impl Actor {
             let entry_id = records.entry(release.region_id).or_insert(release.entry_id);
             *entry_id = (*entry_id).max(release.entry_id);
         }
+        // Release records count against the backlog threshold too.
+        let size = entry_bytes + encode_releases(&records).len();
         let footer = unencoded_footer(object_seq, &entries, !records.is_empty());
         let charge = 1 + footer.len();
         if self.ack_mode == AckMode::Durable
@@ -2384,6 +2387,11 @@ impl Actor {
                 header,
                 entries,
                 releases: records.clone(),
+                charges: self
+                    .pending
+                    .iter()
+                    .filter_map(|append| append.response.charge.clone())
+                    .collect(),
             }),
             bytes: Bytes::new(),
             size,
@@ -2510,13 +2518,19 @@ impl Actor {
             }
             // Compressing and hashing a batch takes milliseconds, during which
             // the actor keeps admitting appends and indexing objects.
+            // The charges stay with the buffers, in the encoding and then here.
+            let mut _charges = Vec::new();
             let encoded = match unencoded {
                 None => None,
                 Some(batch) => {
                     let entry_count = batch.entries.len();
-                    let encode = move || encode_batch(batch.header, batch.entries, &batch.releases);
+                    let encode = move || {
+                        let encoded = encode_batch(batch.header, batch.entries, &batch.releases);
+                        encoded.map(|encoded| (encoded, batch.charges))
+                    };
                     match tokio::task::spawn_blocking(encode).await {
-                        Ok(Ok(encoded)) => {
+                        Ok(Ok((encoded, charges))) => {
+                            _charges = charges;
                             METRIC_OBJECT_STORE_WAL_OBJECT_BYTES
                                 .observe(encoded.bytes.len() as f64);
                             METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
@@ -6776,6 +6790,18 @@ mod tests {
             .collect()
     }
 
+    /// The entries of `count` appends of [`spawn_appends`], one per object.
+    fn expected_appends(region_id: RegionId, count: u64) -> Vec<Entry> {
+        let payloads = (1..=count)
+            .map(|index| (id(index, 1), format!("a{index}")))
+            .collect::<Vec<_>>();
+        let entries = payloads
+            .iter()
+            .map(|(entry_id, data)| (*entry_id, data.as_str()))
+            .collect::<Vec<_>>();
+        expected_entries(region_id, &entries)
+    }
+
     #[tokio::test]
     async fn test_store_reads_only_region_segments_in_entry_order() {
         let _serialized = SERIALIZED.lock().await;
@@ -8001,7 +8027,8 @@ mod tests {
 
         // Objects 3 and 2 become durable before object 1 and free a slot
         // each, but nothing is acknowledged ahead of object 1.
-        for (released, expected_next) in [(3, 5), (2, 6)] {
+        let last = MAX_IN_FLIGHT_CREATES as u64 + 2;
+        for (released, expected_next) in [(3, last - 1), (2, last)] {
             releases.remove(&released).unwrap().send(true).unwrap();
             let (object_seq, release) = next_parked_operation(&mut parked).await;
             assert_eq!(expected_next, object_seq);
@@ -8028,9 +8055,11 @@ mod tests {
         }
         assert_eq!(id(3, 1), latest(&store, region_id));
 
-        // Object 6 before object 5: the append of object 6 waits for it.
+        // The later objects before object 5: their appends wait for it.
         releases.remove(&4).unwrap().send(true).unwrap();
-        releases.remove(&6).unwrap().send(true).unwrap();
+        for object_seq in 6..=last {
+            releases.remove(&object_seq).unwrap().send(true).unwrap();
+        }
         let fourth = timeout(WAIT, appends.next().unwrap())
             .await
             .unwrap()
@@ -8055,10 +8084,13 @@ mod tests {
             MAX_IN_FLIGHT_CREATES,
             io.max_in_flight.load(Ordering::SeqCst)
         );
-        assert_eq!(vec![1, 2, 3, 4, 5, 6], collected_object_seqs(&store).await);
+        assert_eq!(
+            (1..=last).collect::<Vec<_>>(),
+            collected_object_seqs(&store).await
+        );
         // Every batch extends the batch sealed before it, whichever was
         // durable first.
-        for object_seq in 1..=6 {
+        for object_seq in 1..=last {
             let header = decode_header(&io.get(object_seq).await.unwrap()).unwrap();
             assert_eq!(
                 Some(object_seq - 1),
@@ -8066,17 +8098,7 @@ mod tests {
             );
         }
         assert_eq!(
-            expected_entries(
-                region_id,
-                &[
-                    (id(1, 1), "a1"),
-                    (id(2, 1), "a2"),
-                    (id(3, 1), "a3"),
-                    (id(4, 1), "a4"),
-                    (id(5, 1), "a5"),
-                    (id(6, 1), "a6")
-                ]
-            ),
+            expected_appends(region_id, last),
             read_entries(&store, region_id, 1).await
         );
     }
@@ -8092,8 +8114,8 @@ mod tests {
         round_trip_actor(&store).await;
         assert!(parked.try_recv().is_err());
 
-        // Object 1 fails while objects 2 to 4 are in flight and object 5 waits
-        // for a slot: every batch fails at once.
+        // Object 1 fails while the others are in flight and the last waits for
+        // a slot: every batch fails at once.
         releases.remove(&1).unwrap().send(false).unwrap();
         for append in appends {
             let error = timeout(WAIT, append).await.unwrap().unwrap().unwrap_err();
@@ -8109,28 +8131,37 @@ mod tests {
         // The creates of the failed batches still hold their slots, so only
         // one retry starts until they complete; what they store is off the
         // chain.
+        let retried = MAX_IN_FLIGHT_CREATES as u64 + 2;
         let retries = spawn_appends(&store, region_id, 2).await;
         let (object_seq, first) = next_parked_operation(&mut parked).await;
-        assert_eq!(6, object_seq);
+        assert_eq!(retried, object_seq);
         round_trip_actor(&store).await;
         assert!(parked.try_recv().is_err());
         for release in releases.into_values() {
             release.send(true).unwrap();
         }
         let (object_seq, second) = next_parked_operation(&mut parked).await;
-        assert_eq!(7, object_seq);
+        assert_eq!(retried + 1, object_seq);
         first.send(true).unwrap();
         second.send(true).unwrap();
-        for (retry, object_seq) in retries.into_iter().zip(6..) {
+        for (retry, object_seq) in retries.into_iter().zip(retried..) {
             let response = timeout(WAIT, retry).await.unwrap().unwrap().unwrap();
             assert_eq!(
                 HashMap::from([(region_id, id(object_seq, 1))]),
                 response.last_entry_ids
             );
         }
-        assert_eq!(vec![2, 3, 4, 6, 7], collected_object_seqs(&store).await);
         assert_eq!(
-            expected_entries(region_id, &[(id(6, 1), "a1"), (id(7, 1), "a2")]),
+            (2..retried - 1)
+                .chain([retried, retried + 1])
+                .collect::<Vec<_>>(),
+            collected_object_seqs(&store).await
+        );
+        assert_eq!(
+            expected_entries(
+                region_id,
+                &[(id(retried, 1), "a1"), (id(retried + 1, 1), "a2")]
+            ),
             read_entries(&store, region_id, 1).await
         );
     }
@@ -8721,6 +8752,45 @@ mod tests {
         store.release_creates();
         timeout(WAIT, stop).await.unwrap().unwrap();
         timeout(WAIT, ticket).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_durable_budget_covers_a_failed_batch_until_its_create_ends() {
+        let _serialized = SERIALIZED.lock().await;
+        let (store, _, mut parked) = open_parking_creates(memory_store(), &eager()).await;
+        let appends = spawn_appends(&store, region(1), 2).await;
+        let mut releases = parked_operations(&mut parked, 2).await;
+        let charged = || MAX_PENDING_APPEND_BYTES - store.append_budget.available_permits();
+        let both = charged();
+
+        // Both appends fail with object 1, but the create of object 2 still
+        // holds the buffers of its batch.
+        releases.remove(&1).unwrap().send(false).unwrap();
+        for append in appends {
+            timeout(WAIT, append).await.unwrap().unwrap().unwrap_err();
+        }
+        assert_eq!(both / 2, charged());
+        releases.remove(&2).unwrap().send(true).unwrap();
+        wait_until(|| charged() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn test_store_backlog_counts_release_records_before_they_are_encoded() {
+        let _serialized = SERIALIZED.lock().await;
+        let (store, _, mut parked) =
+            open_parking_creates(memory_store(), &enqueued(manual())).await;
+        let regions = 100;
+        let backlog = inspect_actor(&store, move |actor| {
+            for number in 1..=regions {
+                actor.keep_release(release(region(number), 1));
+            }
+            assert!(actor.flush_open_batch());
+            actor.unpersisted_bytes()
+        })
+        .await;
+        assert!(backlog >= regions as usize * 16, "backlog: {backlog}");
+        let (_, create) = next_parked_operation(&mut parked).await;
+        create.send(true).unwrap();
     }
 
     #[tokio::test]
@@ -9620,7 +9690,7 @@ mod tests {
         let count = MAX_IN_FLIGHT_CREATES + 1;
         let first = (MAX_DURABLE_DESCRIPTORS - 2 * count) as u64;
         let mut replies = inspect_actor(&store, move |actor| {
-            // Exactly enough room for four in-flight releases and one pending.
+            // Exactly enough room for the in-flight releases and one pending.
             actor.unindexed = (1..first).collect();
             actor.next_object_seq = Some(first);
             let mut replies = Vec::new();
@@ -9661,7 +9731,7 @@ mod tests {
         let _serialized = SERIALIZED.lock().await;
         let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
         let region_id = region(1);
-        // Four creates are in flight, the fifth batch waits for a slot.
+        // Every slot is taken; the last batch waits for one.
         let appends = spawn_appends(&store, region_id, MAX_IN_FLIGHT_CREATES + 1).await;
         let mut releases = parked_operations(&mut parked, MAX_IN_FLIGHT_CREATES).await;
         assert!(parked.try_recv().is_err());
@@ -9681,9 +9751,13 @@ mod tests {
         for object_seq in [3, 1, 4, 2] {
             releases.remove(&object_seq).unwrap().send(true).unwrap();
         }
+        for release in releases.into_values() {
+            release.send(true).unwrap();
+        }
         timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
         let mut appends = appends.into_iter();
-        for object_seq in 1..=MAX_IN_FLIGHT_CREATES as u64 {
+        let last = MAX_IN_FLIGHT_CREATES as u64;
+        for object_seq in 1..=last {
             let response = timeout(WAIT, appends.next().unwrap())
                 .await
                 .unwrap()
@@ -9702,8 +9776,11 @@ mod tests {
         assert_stopped(&error);
         // No create was started after stop began.
         assert!(parked.try_recv().is_err());
-        assert_eq!(vec![0, 1, 2, 3, 4], object_seqs(io.as_ref()).await);
-        assert_eq!(id(4, 1), latest(&store, region_id));
+        assert_eq!(
+            (0..=last).collect::<Vec<_>>(),
+            object_seqs(io.as_ref()).await
+        );
+        assert_eq!(id(last, 1), latest(&store, region_id));
         timeout(WAIT, store.command_tx.closed()).await.unwrap();
     }
 
@@ -14028,6 +14105,13 @@ mod tests {
             object_bytes_of(&[(region(1), "a1")])
         }
 
+        /// The length of the objects of `count` appends of [`spawn_appends`].
+        fn appended_object_bytes(count: u64) -> u64 {
+            (1..=count)
+                .map(|index| object_bytes_of(&[(region(1), &format!("a{index}"))]))
+                .sum()
+        }
+
         /// The length of an object that holds one release record alone.
         fn release_object() -> u64 {
             let releases = BTreeMap::from([(region(1), 0)]);
@@ -16123,10 +16207,10 @@ mod tests {
             );
         }
 
-        /// Four creates are in flight and a fifth batch waits for a slot when
-        /// `stop` begins: the fifth is dropped; objects 4 to 2 complete while
+        /// Every slot is taken and one more batch waits for a slot when `stop`
+        /// begins: that batch is dropped; the later objects complete while
         /// object 1 stays parked and nothing is acknowledged or indexed; then
-        /// object 1 releases the four acknowledgements in order.
+        /// object 1 releases the acknowledgements in order.
         async fn creates_succeed_after_stop_began() {
             let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
             let before = Counters::sample();
@@ -16162,30 +16246,24 @@ mod tests {
             timeout(WAIT, stop).await.unwrap().unwrap().unwrap();
 
             // Nothing is collected once stop began.
-            assert_eq!(vec![0, 1, 2, 3, 4], object_seqs(io.as_ref()).await);
-            assert_indexed(io.as_ref(), &[0, 1, 2, 3, 4]).await;
+            let created = MAX_IN_FLIGHT_CREATES as u64;
+            let object_seqs_kept = (0..=created).collect::<Vec<_>>();
+            assert_eq!(object_seqs_kept, object_seqs(io.as_ref()).await);
+            assert_indexed(io.as_ref(), &object_seqs_kept).await;
             assert!(terminal(&store.terminal_error).is_none());
             assert_eq!(
-                expected_entries(
-                    region_id,
-                    &[
-                        (id(1, 1), "a1"),
-                        (id(2, 1), "a2"),
-                        (id(3, 1), "a3"),
-                        (id(4, 1), "a4")
-                    ]
-                ),
+                expected_appends(region_id, created),
                 read_entries(&store, region_id, 1).await
             );
             assert_eq!(
                 Counters {
-                    created_objects: 4,
-                    seal_to_durable: 4,
+                    created_objects: created,
+                    seal_to_durable: created,
                     // The dropped batch was sealed but never encoded.
-                    sealed_objects: 4,
-                    object_bytes: 4 * one_entry_object(),
-                    object_entries: 4,
-                    acknowledged_appends: 4,
+                    sealed_objects: created,
+                    object_bytes: appended_object_bytes(created),
+                    object_entries: created,
+                    acknowledged_appends: created,
                     reads: 1,
                     ..Counters::default()
                 },
@@ -16295,8 +16373,8 @@ mod tests {
             );
         }
 
-        /// Seven sealed batches leave no room for the two an admission can
-        /// seal: the next append is held back and counted as stalled, and it
+        /// One batch short of the limit leaves no room for the two an admission
+        /// can seal: the next append is held back and counted as stalled, and it
         /// is admitted once object 1 is durable, which records its wait.
         async fn append_held_back_by_full_sealed_batches() {
             let (store, io, mut parked) = open_parking_creates(memory_store(), &eager()).await;
@@ -16339,7 +16417,7 @@ mod tests {
                     created_objects: sealed,
                     seal_to_durable: sealed,
                     sealed_objects: sealed,
-                    object_bytes: sealed * one_entry_object(),
+                    object_bytes: appended_object_bytes(sealed - 1) + one_entry_object(),
                     object_entries: sealed,
                     acknowledged_appends: sealed,
                     deleted_objects: 1,
