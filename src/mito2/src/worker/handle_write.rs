@@ -1855,8 +1855,8 @@ pub(crate) mod tests {
         let provider = Provider::object_store_provider(filler, prefix.clone());
         store.hold_creates();
         let mut tickets = Vec::new();
-        // Seven batches can seal. One more waits in the actor and 16 in the append channel.
-        for i in 1..=24 {
+        // 31 batches can seal. One more waits in the actor and 16 in the append channel.
+        for i in 1..=48 {
             let entry = store.entry(vec![i as u8], i, filler, &provider).unwrap();
             let ticket =
                 tokio::time::timeout(Duration::from_secs(5), store.submit_batch(vec![entry]))
@@ -1899,7 +1899,7 @@ pub(crate) mod tests {
         let controls = stored_entry_ids(&reopened, filler).await;
         let target = stored_entry_ids(&reopened, id).await;
         reopened.stop().await.unwrap();
-        assert_eq!(24, controls.len());
+        assert_eq!(48, controls.len());
         assert!(target.is_empty());
         assert!(
             result.is_err(),
