@@ -137,7 +137,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let write = self.inflight_writes.queue.pop_front().unwrap();
         self.apply_write(write, result).await;
         self.apply_ready_writes().await;
-        self.inflight_writes.prepare_waiting();
     }
 
     /// Applies the writes at the front of the queue whose append has completed.
@@ -149,6 +148,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let write = self.inflight_writes.queue.pop_front().unwrap();
             self.apply_write(write, result).await;
         }
+        self.inflight_writes.prepare_waiting();
     }
 
     /// Prepares the write requests and submits their WAL entries. The writes wait in flight
@@ -1695,14 +1695,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_object_wal_merged_conversion_keeps_write_results() {
         let tag = ValueData::StringValue("a".to_string());
+        assert_eq!((1, true), convert_with_good_writes(2, tag.clone()).await);
         // No time partition can hold the timestamp, which fails the installation of the write.
-        check_merged_conversion_fails_only(i64::MIN, tag).await;
+        assert_eq!((4, false), convert_with_good_writes(i64::MIN, tag).await);
         // The tag is a string, so an integer fails the conversion of the write.
-        check_merged_conversion_fails_only(2, ValueData::I64Value(0)).await;
+        let tag = ValueData::I64Value(0);
+        assert_eq!((4, false), convert_with_good_writes(2, tag).await);
     }
 
-    /// Converts a write of `bad_ts` and `bad_tag` with good ones before and after it.
-    async fn check_merged_conversion_fails_only(bad_ts: i64, bad_tag: ValueData) {
+    /// Converts a write of `ts` and `tag` with good ones before and after it, which must succeed.
+    /// Returns the number of parts and whether the write succeeds.
+    async fn convert_with_good_writes(ts: i64, tag: ValueData) -> (usize, bool) {
         use crate::memtable::bulk::BulkMemtableBuilder;
 
         let id = RegionId::new(1, 1);
@@ -1715,7 +1718,7 @@ pub(crate) mod tests {
         let (mut ctx, first) = ctx_with_provider(id, &vc, provider, false);
         let mut waiters = vec![first];
         let good_tag = ValueData::StringValue("a".to_string());
-        for (ts, tag) in [(1, good_tag.clone()), (bad_ts, bad_tag), (3, good_tag)] {
+        for (ts, tag) in [(1, good_tag.clone()), (ts, tag), (3, good_tag)] {
             let (tx, rx) = oneshot::channel();
             ctx.push_mutation(
                 OpType::Put as i32,
@@ -1741,6 +1744,7 @@ pub(crate) mod tests {
             waiters.push(rx);
         }
         let parts = ctx.take_part_builder().unwrap()();
+        let num_parts = parts.len();
         ctx.finish_parts(parts);
         ctx.write_memtables().await;
         drop(ctx);
@@ -1748,8 +1752,11 @@ pub(crate) mod tests {
         for waiter in waiters {
             results.push(waiter.await.unwrap().is_ok());
         }
-        assert_eq!(vec![true, true, false, true], results);
-        assert_eq!(3, vc.current().version.memtables.num_rows());
+        let ok = results.remove(2);
+        assert_eq!(vec![true; 3], results);
+        let num_rows = vc.current().version.memtables.num_rows();
+        assert_eq!(3 + u64::from(ok), num_rows);
+        (num_parts, ok)
     }
 
     #[tokio::test]
