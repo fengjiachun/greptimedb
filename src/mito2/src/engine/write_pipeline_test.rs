@@ -314,9 +314,8 @@ async fn test_writes_converted_into_one_part_keep_the_last_value() {
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let mut writes = vec![put_range(&engine, region_id, &schema, 0, 1)];
     assert_eq!(1, wait_paused(paused).await);
-    // The worker takes the queued writes as one batch. They write two rows in turns, and every
-    // thread that converts them gets several.
-    let num_writes = (4 * common_stat::get_total_cpu_cores()).min(64);
+    // The worker takes the queued writes as one batch. They write two rows in turns.
+    let num_writes = 8;
     for i in 0..num_writes {
         let key = ["a", "b"][i % 2];
         let rows = rows_of(&schema, build_rows_for_key(key, 7, 8, i));
@@ -352,6 +351,34 @@ async fn test_writes_converted_into_one_part_keep_the_last_value() {
     reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
     let replayed = scan_rows(&engine, region_id).await;
     assert_eq!(expected, sorted_lines(&replayed));
+}
+
+/// The rows convert and go to the memtable, but the client must not take the write as done.
+#[tokio::test]
+async fn test_lease_expires_while_a_converted_write_is_in_flight() {
+    let mut env = TestEnv::with_prefix("pipeline-lease-expires").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    engine.require_write_lease();
+    let now = Instant::now();
+    let deadline = now + WAIT;
+    engine.freeze_lease_clock(now);
+    engine
+        .set_region_role_with_lease(region_id, RegionRole::Leader, now, deadline, None)
+        .unwrap();
+
+    log_store.hold_creates();
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let write = put_range(&engine, region_id, &schema, 0, 3);
+    assert_eq!(1, wait_paused(paused).await);
+    engine.freeze_lease_clock(deadline);
+    resume.send(()).unwrap();
+    log_store.release_creates();
+
+    wait_refused(write, StatusCode::RegionNotReady).await;
+    assert_eq!(3, count_rows(&engine, region_id).await);
 }
 
 #[tokio::test]

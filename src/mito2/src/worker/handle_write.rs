@@ -951,9 +951,6 @@ impl InFlightWrite {
     /// Try to convert the batch while its append is pending. If every slot is occupied the write
     /// keeps the rows, which convert once a slot is free or after the append. Never queue work
     /// for a slot.
-    ///
-    /// The mutations of the batch convert in parallel, as they do after the WAL append. A single
-    /// thread would bound the throughput of a region to its conversion speed.
     fn prepare(&mut self, slots: &Arc<Semaphore>) {
         if self.ticket.is_none() {
             return;
@@ -971,33 +968,10 @@ impl InFlightWrite {
         }
         // A stopped worker drops the handle. Keep the bytes charged and the
         // slot occupied until the last row in the blocking task is released.
-        let guard = Arc::new((permit, self.charge.clone()));
-        let num_mutations: usize = jobs.iter().map(|(_, (mutations, _))| mutations.len()).sum();
-        let chunk_size = num_mutations.div_ceil(common_stat::get_total_cpu_cores().max(1));
-        let mut tasks = Vec::new();
-        for (id, (mutations, build)) in jobs {
-            let mut mutations = mutations.into_iter().peekable();
-            while mutations.peek().is_some() {
-                let chunk: Vec<_> = mutations.by_ref().take(chunk_size).collect();
-                let (build, guard) = (build.clone(), guard.clone());
-                let task = common_runtime::spawn_blocking_global(move || {
-                    let _guard = guard;
-                    build(chunk)
-                });
-                tasks.push((id, task));
-            }
-        }
-        self.preparation = Some(common_runtime::spawn_global(async move {
-            let _guard = guard;
-            let mut batch: PreparedBatch = Vec::new();
-            for (id, task) in tasks {
-                let parts = task.await.expect("private part builder failed");
-                match batch.last_mut() {
-                    Some((last, values)) if *last == id => values.extend(parts),
-                    _ => batch.push((id, parts)),
-                }
-            }
-            batch
+        let charge = self.charge.clone();
+        self.preparation = Some(common_runtime::spawn_blocking_global(move || {
+            let _guard = (permit, charge);
+            jobs.into_iter().map(|(id, build)| (id, build())).collect()
         }));
     }
 
@@ -1695,9 +1669,18 @@ pub(crate) mod tests {
         (ctx, rx)
     }
 
-    /// The writes of a batch convert on several threads. Each keeps its own result.
+    /// Writes that convert into one part keep their own results.
     #[tokio::test]
-    async fn test_object_wal_parallel_conversion_keeps_write_results() {
+    async fn test_object_wal_merged_conversion_keeps_write_results() {
+        let tag = ValueData::StringValue("a".to_string());
+        // No time partition can hold the timestamp, which fails the installation of the write.
+        check_merged_conversion_fails_only(i64::MIN, tag).await;
+        // The tag is a string, so an integer fails the conversion of the write.
+        check_merged_conversion_fails_only(2, ValueData::I64Value(0)).await;
+    }
+
+    /// Converts a write of `bad_ts` and `bad_tag` with good ones before and after it.
+    async fn check_merged_conversion_fails_only(bad_ts: i64, bad_tag: ValueData) {
         use crate::memtable::bulk::BulkMemtableBuilder;
 
         let id = RegionId::new(1, 1);
@@ -1709,16 +1692,8 @@ pub(crate) mod tests {
         let provider = Provider::object_store_provider(id, "wal".to_string());
         let (mut ctx, first) = ctx_with_provider(id, &vc, provider, false);
         let mut waiters = vec![first];
-        // More writes than threads, so some of them share a task.
-        let num_writes = 2 * common_stat::get_total_cpu_cores() + 3;
-        let bad = num_writes / 2;
-        for i in 1..num_writes {
-            // The tag is a string, so an integer fails the conversion of its write.
-            let tag = if i == bad {
-                ValueData::I64Value(0)
-            } else {
-                ValueData::StringValue("a".to_string())
-            };
+        let good_tag = ValueData::StringValue("a".to_string());
+        for (ts, tag) in [(1, good_tag.clone()), (bad_ts, bad_tag), (3, good_tag)] {
             let (tx, rx) = oneshot::channel();
             ctx.push_mutation(
                 OpType::Put as i32,
@@ -1729,7 +1704,7 @@ pub(crate) mod tests {
                     ],
                     rows: vec![Row {
                         values: vec![
-                            ts_ms_value(i as i64),
+                            ts_ms_value(ts),
                             api::v1::Value {
                                 value_data: Some(tag),
                             },
@@ -1743,35 +1718,16 @@ pub(crate) mod tests {
             );
             waiters.push(rx);
         }
-        let mut contexts = HashMap::from([(id, ctx)]);
-        let wal = Wal::new(Arc::new(MockLogStore::default()));
-        let ticket = submit_ticket(&wal, &mut contexts).await;
-        let bytes = Arc::new(AtomicUsize::new(0));
-        let mut writes = InFlightWrites::new(
-            7,
-            bytes.clone(),
-            IntGauge::new("test_wait_depth", "test").unwrap(),
-        );
-        writes.push_back(
-            contexts,
-            Some(ticket),
-            Instant::now(),
-            Charge::new(Vec::new(), bytes),
-        );
-        let result = writes.wait_front().await.unwrap();
-        let mut write = writes.queue.pop_front().unwrap();
-        let mut contexts = std::mem::take(&mut write.region_ctxs);
-        assert!(complete_wal(result, &mut contexts));
-        let mut ctx = contexts.remove(&id).unwrap();
+        let parts = ctx.take_part_builder().unwrap()();
+        ctx.finish_parts(parts);
         ctx.write_memtables().await;
         drop(ctx);
-        for (i, waiter) in waiters.into_iter().enumerate() {
-            assert_eq!(i != bad, waiter.await.unwrap().is_ok(), "write {i}");
+        let mut results = Vec::new();
+        for waiter in waiters {
+            results.push(waiter.await.unwrap().is_ok());
         }
-        assert_eq!(
-            num_writes as u64 - 1,
-            vc.current().version.memtables.num_rows()
-        );
+        assert_eq!(vec![true, true, false, true], results);
+        assert_eq!(3, vc.current().version.memtables.num_rows());
     }
 
     #[tokio::test]
