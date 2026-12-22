@@ -34,7 +34,7 @@ use store_api::region_engine::{
 };
 use store_api::region_request::{
     AddColumn, AddColumnLocation, AffectedRows, AlterKind, RegionAlterRequest, RegionCloseRequest,
-    RegionFlushRequest, RegionPutRequest, RegionRequest,
+    RegionDeleteRequest, RegionFlushRequest, RegionPutRequest, RegionRequest,
 };
 use store_api::storage::RegionId;
 use tokio::sync::oneshot;
@@ -54,8 +54,8 @@ use crate::engine::staging_test::{enter_staging, first_file, submit_staging_edit
 use crate::region::MitoRegionRef;
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
 use crate::test_util::{
-    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, put_rows, reopen_region,
-    rows_schema,
+    CreateRequestBuilder, TestEnv, build_delete_rows_for_key, build_rows, build_rows_for_key,
+    put_rows, reopen_region, rows_schema,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -314,12 +314,31 @@ async fn test_writes_converted_into_one_part_keep_the_last_value() {
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let mut writes = vec![put_range(&engine, region_id, &schema, 0, 1)];
     assert_eq!(1, wait_paused(paused).await);
-    // The worker takes the queued writes as one batch. They write two rows in turns.
-    let num_writes = 8;
-    for i in 0..num_writes {
-        let key = ["a", "b"][i % 2];
-        let rows = rows_of(&schema, build_rows_for_key(key, 7, 8, i));
-        writes.push(put(&engine, region_id, rows, false));
+    // The worker takes the queued writes as one batch. They write rows `a` and `b` in turns,
+    // then delete `a` and write it again, and write `c` and delete it.
+    let put_row = |key, value| {
+        let rows = rows_of(&schema, build_rows_for_key(key, 7, 8, value));
+        put_request(rows, false)
+    };
+    let mut keys = schema.clone();
+    keys.retain(|column| column.semantic_type != SemanticType::Field as i32);
+    let delete_row = |key| {
+        RegionRequest::Delete(RegionDeleteRequest {
+            rows: rows_of(&keys, build_delete_rows_for_key(key, 7, 8)),
+            hint: None,
+            partition_expr_version: None,
+        })
+    };
+    let mut requests: Vec<_> = (0..8).map(|i| put_row(["a", "b"][i % 2], i)).collect();
+    requests.extend([
+        delete_row("a"),
+        put_row("a", 8),
+        put_row("c", 9),
+        delete_row("c"),
+    ]);
+    let num_writes = requests.len();
+    for (i, request) in requests.into_iter().enumerate() {
+        writes.push(send_request(&engine, region_id, request));
         wait_until(|| worker.queued_requests() == i + 1).await;
     }
     resume.send(()).unwrap();
@@ -332,20 +351,15 @@ async fn test_writes_converted_into_one_part_keep_the_last_value() {
         num_writes as u64 + 1,
         region.version_control.committed_sequence()
     );
-    let last = num_writes as f64 - 1.0;
-    let table = format!(
-        "\
+    let table = "\
 +-------+---------+---------------------+
 | tag_0 | field_0 | ts                  |
 +-------+---------+---------------------+
 | 0     | 0.0     | 1970-01-01T00:00:00 |
-| a     | {:<7?} | 1970-01-01T00:00:07 |
-| b     | {:<7?} | 1970-01-01T00:00:07 |
-+-------+---------+---------------------+",
-        last - 1.0,
-        last,
-    );
-    let expected = sorted_lines(&table);
+| a     | 8.0     | 1970-01-01T00:00:07 |
+| b     | 7.0     | 1970-01-01T00:00:07 |
++-------+---------+---------------------+";
+    let expected = sorted_lines(table);
     let written = scan_rows(&engine, region_id).await;
     assert_eq!(expected, sorted_lines(&written));
     reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
