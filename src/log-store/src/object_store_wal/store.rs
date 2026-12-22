@@ -789,7 +789,8 @@ impl ObjectStoreLogStore {
                 .clone()
                 .acquire_many_owned(requested as u32)
                 .await
-                .expect("the budget is never closed");
+                .ok()
+                .context(ObjectStoreWalStoppedSnafu)?;
             METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES.add(requested as i64);
             Some(AppendCharge {
                 _permit: permit,
