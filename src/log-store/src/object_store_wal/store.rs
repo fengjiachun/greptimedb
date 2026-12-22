@@ -1147,6 +1147,8 @@ impl LogStore for ObjectStoreLogStore {
     /// Issued deletes are still awaited.
     async fn stop(&self) -> Result<()> {
         self.stopped.store(true, Ordering::Release);
+        // An append that still waits for the budget fails at once.
+        self.append_budget.close();
         let (response_tx, response_rx) = oneshot::channel();
         let sent = self
             .command_tx
@@ -8573,6 +8575,37 @@ mod tests {
             second.last_entry_ids
         );
         store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_stop_fails_an_append_that_waits_for_the_budget() {
+        let _serialized = SERIALIZED.lock().await;
+        let config = ObjectStoreWalConfig {
+            max_unpersisted_bytes: ReadableSize(1),
+            ..eager()
+        };
+        let store = open(memory_store(), &config).await;
+        let region_id = region(1);
+        let mut data = Vec::with_capacity(MAX_PENDING_APPEND_BYTES - size_of::<Entry>());
+        data.push(1);
+        let large = store
+            .entry(data, 0, region_id, &provider(region_id))
+            .unwrap();
+        store.hold_creates();
+        let ticket = store.submit_batch(vec![large]).await.unwrap();
+        let mut waiting = store.submit_batch(vec![entry(&store, region_id, "x")]);
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        // The upload is still held, so the stop itself waits.
+        let mut stop = store.stop();
+        assert!(futures::poll!(&mut stop).is_pending());
+        let Err(error) = timeout(WAIT, waiting).await.unwrap() else {
+            panic!("a stopped store must not take the append");
+        };
+        assert!(matches!(error, Error::ObjectStoreWalStopped { .. }));
+        store.release_creates();
+        timeout(WAIT, stop).await.unwrap().unwrap();
+        timeout(WAIT, ticket).await.unwrap().unwrap();
     }
 
     #[tokio::test]
