@@ -8529,6 +8529,7 @@ dependencies = [
  "futures",
  "futures-util",
  "lazy_static",
+ "lz4_flex 0.14.0",
  "object-store",
  "pin-project",
  "prometheus",
@@ -9093,6 +9094,7 @@ name = "mito-codec"
 version = "1.4.0-beta.1"
 dependencies = [
  "api",
+ "arrow-schema 59.2.0",
  "bytes",
  "common-base",
  "common-decimal",

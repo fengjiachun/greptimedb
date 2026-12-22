@@ -35,10 +35,12 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use api::v1::GreptimeRequest;
 use axum::response::IntoResponse;
 use common_memory_manager::MemoryGuard;
 use futures::future::BoxFuture;
 use http::Request;
+use prost::Message;
 use tonic::Status;
 use tonic::codegen::Service;
 use tonic::server::NamedService;
@@ -66,6 +68,36 @@ pub(crate) struct PreDecodeMemoryReservation {
 impl PreDecodeMemoryReservation {
     pub(crate) fn reserved_bytes(&self) -> u64 {
         self._guard.granted_bytes()
+    }
+}
+
+/// The quota held by one executing database request. A compressed stream
+/// shares a single reservation across its sequential messages.
+pub(crate) enum RequestCharge {
+    Stream {
+        _reservation: PreDecodeMemoryReservation,
+    },
+    Message {
+        _guard: MemoryGuard<RequestMemoryMetrics>,
+    },
+}
+
+impl RequestCharge {
+    pub(crate) async fn admit(
+        limiter: Option<&ServerMemoryLimiter>,
+        reservation: Option<&PreDecodeMemoryReservation>,
+        request: &GreptimeRequest,
+    ) -> crate::error::Result<Option<Self>> {
+        if let Some(reservation) = reservation {
+            return Ok(Some(Self::Stream {
+                _reservation: reservation.clone(),
+            }));
+        }
+        let Some(limiter) = limiter else {
+            return Ok(None);
+        };
+        let guard = limiter.admit_stream(request.encoded_len() as u64).await?;
+        Ok(Some(Self::Message { _guard: guard }))
     }
 }
 

@@ -34,7 +34,7 @@ use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
 use crate::request::OptionOutputTx;
 use crate::wal::{EntryId, WalWriter};
 
-/// Notifier to notify write result on drop.
+/// Reports successful writes after publication. An abandoned write fails its waiter.
 struct WriteNotify {
     /// Error to send to the waiter.
     err: Option<Arc<Error>>,
@@ -69,16 +69,18 @@ impl WriteNotify {
 
 impl Drop for WriteNotify {
     fn drop(&mut self) {
-        // A panic may have interrupted the write, so it must not be reported as written.
-        if self.err.is_none() && std::thread::panicking() {
-            self.err = Some(Arc::new(
-                UnexpectedSnafu {
-                    reason: "the write was interrupted by a panic",
-                }
-                .build(),
-            ));
+        // Cancellation can drop a suspended submission before it has a WAL ticket.
+        if let Some(sender) = self.sender.take_inner() {
+            let err = self.err.take().unwrap_or_else(|| {
+                Arc::new(
+                    UnexpectedSnafu {
+                        reason: "the write was interrupted before publication",
+                    }
+                    .build(),
+                )
+            });
+            sender.send(Err(err).context(WriteGroupSnafu));
         }
-        self.notify_result();
     }
 }
 
@@ -112,13 +114,15 @@ pub(crate) struct RegionWriteCtx {
     /// We keep [WalEntry] instead of mutations to avoid taking mutations
     /// out of the context to construct the wal entry when we write to the wal.
     wal_entry: WalEntry,
+    /// Some while a job owns the mutations, then its results in notifier order.
+    prepared: Option<Vec<Result<BulkPart>>>,
     /// Mutations that skip WAL, paired with their write notifiers.
     memtable_mutations: Vec<(Mutation, WriteNotify)>,
     /// Wal options of the region being written to.
     provider: Provider,
     /// Notifiers to send write results to waiters.
     ///
-    /// The i-th notify is for the i-th mutation in `wal_entry`.
+    /// The i-th notify is for the i-th mutation in `wal_entry` or `prepared`.
     wal_notifiers: Vec<WriteNotify>,
     /// Notifiers for bulk requests.
     bulk_notifiers: Vec<WriteNotify>,
@@ -165,6 +169,7 @@ impl RegionWriteCtx {
             max_sequence: None,
             next_entry_id: last_entry_id + 1,
             wal_entry: WalEntry::default(),
+            prepared: None,
             memtable_mutations: Vec::new(),
             provider,
             wal_notifiers: Vec::new(),
@@ -238,6 +243,53 @@ impl RegionWriteCtx {
         Ok(())
     }
 
+    /// Transfers only the row data and immutable conversion inputs. The worker
+    /// retains the notifiers, sequence and choice of installation partition.
+    pub(crate) fn take_part_builder(
+        &mut self,
+    ) -> Option<impl FnOnce() -> Vec<Result<BulkPart>> + use<>> {
+        if !matches!(self.provider, Provider::ObjectStore(_))
+            || self.failed
+            || self.prepared.is_some()
+            || self.skip_wal()
+            || !self.memtable_mutations.is_empty()
+            || !self.bulk_parts.is_empty()
+            || self.needs_sequence_order()
+            || self
+                .wal_entry
+                .mutations
+                .iter()
+                .any(|m| m.rows.as_ref().is_none_or(|rows| rows.rows.is_empty()))
+        {
+            return None;
+        }
+        let convert = self.version.memtables.mutable.bulk_converter()?;
+        let metadata = self.version.metadata.clone();
+        let mutations = mem::take(&mut self.wal_entry.mutations);
+        self.prepared = Some(Vec::new());
+        #[cfg(test)]
+        let barrier = (self.region_id, self.version_control.clone());
+        Some(move || {
+            #[cfg(test)]
+            futures::executor::block_on(test_hooks::pause_before_bulk_install(
+                barrier.0, &barrier.1,
+            ));
+            mutations
+                .into_iter()
+                .map(|mutation| {
+                    let kvs = KeyValues::new(&metadata, mutation)
+                        .expect("checked that the mutation has rows");
+                    convert(&kvs)
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn finish_parts(&mut self, parts: Vec<Result<BulkPart>>) {
+        assert_eq!(self.wal_notifiers.len(), parts.len());
+        self.prepared = Some(parts);
+    }
+
     /// Takes the region's current version, whose mutable memtable receives the writes. Since the
     /// context was created, a memtable may have been frozen and the end of staging may have
     /// changed the partition expression, but never the columns. A context without a WAL entry
@@ -264,11 +316,23 @@ impl RegionWriteCtx {
         &self.version_control
     }
 
+    #[cfg(test)]
+    pub(crate) fn buffered_rows(&self) -> usize {
+        self.wal_entry
+            .mutations
+            .iter()
+            .filter_map(|mutation| mutation.rows.as_ref())
+            .map(|rows| rows.rows.len())
+            .sum()
+    }
+
     /// Returns whether writes in this context should skip WAL.
     pub(crate) fn skip_wal(&self) -> bool {
         self.provider == Provider::Noop
             || self.version.options.skip_wal
-            || (self.wal_entry.mutations.is_empty() && self.wal_entry.bulk_entries.is_empty())
+            || (self.wal_entry.mutations.is_empty()
+                && self.wal_entry.bulk_entries.is_empty()
+                && self.prepared.is_none())
     }
 
     /// Sets error and marks all write operations are failed.
@@ -281,17 +345,16 @@ impl RegionWriteCtx {
 
     /// Sets error for all notifiers. The writes still go to the memtables.
     pub(crate) fn fail_waiters(&mut self, err: Arc<Error>) {
-        // Set error for all notifiers.
-        for notify in self
-            .wal_notifiers
+        for notify in self.notifiers() {
+            notify.err = Some(err.clone());
+        }
+    }
+
+    fn notifiers(&mut self) -> impl Iterator<Item = &mut WriteNotify> {
+        self.wal_notifiers
             .iter_mut()
             .chain(self.memtable_mutations.iter_mut().map(|(_, notify)| notify))
-        {
-            notify.err = Some(err.clone());
-        }
-        for notify in &mut self.bulk_notifiers {
-            notify.err = Some(err.clone());
-        }
+            .chain(&mut self.bulk_notifiers)
     }
 
     /// Returns whether the write operation is already marked as failed.
@@ -330,7 +393,14 @@ impl RegionWriteCtx {
             .written_bytes
             .as_ref()
             .map(|_| mutable_memtable.decoded_bytes());
-        if self.needs_sequence_order() {
+        if let Some(parts) = self.prepared.take() {
+            assert_eq!(parts.len(), self.wal_notifiers.len());
+            for (part, notify) in parts.into_iter().zip(&mut self.wal_notifiers) {
+                if let Err(err) = part.and_then(|part| mutable_memtable.write_prepared(part)) {
+                    notify.err = Some(Arc::new(err));
+                }
+            }
+        } else if self.needs_sequence_order() {
             self.write_in_sequence_order().await;
         } else {
             self.write_mutations().await;
@@ -345,6 +415,9 @@ impl RegionWriteCtx {
             written_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         }
         self.publish_sequence_and_entry_id();
+        for notify in self.notifiers() {
+            notify.notify_result();
+        }
     }
 
     fn is_skip_wal_write(&self, request_skip_wal: bool) -> bool {

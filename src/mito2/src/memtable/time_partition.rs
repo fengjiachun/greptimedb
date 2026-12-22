@@ -245,23 +245,31 @@ impl TimePartitions {
         }
     }
 
-    /// Write key values to memtables.
-    ///
-    /// It creates new partitions if necessary.
-    pub fn write(&self, kvs: &KeyValues) -> Result<()> {
-        if let Some(bulk_schema) = &self.bulk_schema {
+    /// Builds a private part without choosing or changing any time partition.
+    pub(crate) fn bulk_converter(&self) -> Option<impl Fn(&KeyValues) -> Result<BulkPart> + use<>> {
+        let bulk_schema = self.bulk_schema.clone()?;
+        let metadata = self.metadata.clone();
+        let codec = self.primary_key_codec.clone();
+        Some(move |kvs: &KeyValues| {
             let mut converter = BulkPartConverter::new(
-                &self.metadata,
+                &metadata,
                 bulk_schema.clone(),
                 kvs.num_rows(),
-                self.primary_key_codec.clone(),
+                codec.clone(),
                 // Always store primary keys for bulk mode.
                 true,
             );
             converter.append_key_values(kvs)?;
-            let part = converter.convert()?;
+            converter.convert()
+        })
+    }
 
-            return self.write_bulk_inner(part);
+    /// Write key values to memtables.
+    ///
+    /// It creates new partitions if necessary.
+    pub fn write(&self, kvs: &KeyValues) -> Result<()> {
+        if let Some(convert) = self.bulk_converter() {
+            return self.write_bulk_inner(convert(kvs)?);
         }
 
         // Get all parts.
@@ -315,7 +323,7 @@ impl TimePartitions {
     }
 
     /// Writes a bulk part without converting.
-    fn write_bulk_inner(&self, part: BulkPart) -> Result<()> {
+    pub(super) fn write_bulk_inner(&self, part: BulkPart) -> Result<()> {
         let time_type = self
             .metadata
             .time_index_column()

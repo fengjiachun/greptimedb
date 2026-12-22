@@ -262,6 +262,15 @@ impl MutableMemtables {
         self.partitions.write(kvs)
     }
 
+    pub(crate) fn bulk_converter(&self) -> Option<impl Fn(&KeyValues) -> Result<BulkPart> + use<>> {
+        self.partitions.bulk_converter()
+    }
+
+    /// Installs a part already converted to this region's bulk layout.
+    pub(crate) fn write_prepared(&self, part: BulkPart) -> Result<()> {
+        self.partitions.write_bulk_inner(part)
+    }
+
     /// Writes a bulk part to the mutable time partitions.
     pub(crate) fn write_bulk(&self, part: BulkPart) -> Result<()> {
         self.partitions.write_bulk(part)

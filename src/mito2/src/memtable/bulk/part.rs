@@ -832,8 +832,16 @@ impl BulkPartConverter {
         for builder in self.primary_key_column_builders {
             columns.push(builder.into_arrow_array());
         }
-        // Then fields columns.
-        columns.extend(values.fields.iter().map(|field| field.to_arrow_array()));
+        for field in values.fields {
+            let mut array = field.to_arrow_array();
+            drop(field);
+            // Sorting permutes views but shares their backing blocks. Release
+            // spare capacity in nested JSON values while we still own them.
+            if matches!(array.data_type(), ArrowDataType::Struct(_)) {
+                array.shrink_to_fit();
+            }
+            columns.push(array);
+        }
         // Time index.
         let timestamp_index = columns.len();
         columns.push(values.timestamp.to_arrow_array());

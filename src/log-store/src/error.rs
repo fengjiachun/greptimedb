@@ -360,6 +360,26 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Durable WAL descriptor limit {} reached, reopen after reclamation",
+        limit
+    ))]
+    WalDescriptorLimit {
+        limit: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Durable WAL descriptor limit {} approaching, retry after reclamation",
+        limit
+    ))]
+    WalDescriptorPressure {
+        limit: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("WAL object sequence is exhausted, last sequence: {}", last_object_seq))]
     WalObjectSequenceExhausted {
         last_object_seq: u64,
@@ -516,6 +536,17 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Object store WAL needs {requested} bytes for the append, {used} of {limit} bytes reserved"
+    ))]
+    WalAppendLimit {
+        requested: usize,
+        used: usize,
+        limit: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Object store WAL operation failed"))]
     ObjectStoreWal {
         source: Arc<Error>,
@@ -589,13 +620,19 @@ impl ErrorExt for Error {
             | WalObjectConflict { .. }
             | WalObjectSequenceExhausted { .. }
             | WalEntryPositionExhausted { .. } => StatusCode::Unexpected,
-            WalObjectSequenceUnsettled { .. } | WalIoPermitAlreadyInstalled { .. } => {
-                StatusCode::IllegalState
-            }
+            WalObjectSequenceUnsettled { .. }
+            | WalDescriptorLimit { .. }
+            | WalIoPermitAlreadyInstalled { .. } => StatusCode::IllegalState,
 
             InvalidWalObject { source, .. } => source.status_code(),
             ObjectStoreWal { source, .. } => source.status_code(),
-            ObjectStoreWalFailing { .. } => StatusCode::StorageUnavailable,
+            WalAppendLimit {
+                requested, limit, ..
+            } if requested > limit => StatusCode::InvalidArguments,
+            WalAppendLimit { .. } => StatusCode::RateLimited,
+            ObjectStoreWalFailing { .. } | WalDescriptorPressure { .. } => {
+                StatusCode::StorageUnavailable
+            }
             ObjectStoreWalLeaseExpired { .. } => StatusCode::RegionNotReady,
 
             // Object store related errors
@@ -622,6 +659,9 @@ impl ErrorExt for Error {
         match self {
             WalObjectStore { error, .. } => retry_hint_from_opendal_error(error),
             ObjectStoreWal { source, .. } => source.retry_hint(),
+            WalAppendLimit {
+                requested, limit, ..
+            } if requested <= limit => RetryHint::Retryable,
             Io { error, .. } => retry_hint_from_io_error(error),
             FetchEntry { .. }
             | RaftEngine { .. }
