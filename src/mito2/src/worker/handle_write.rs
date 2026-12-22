@@ -913,8 +913,11 @@ struct InFlightWrite {
 type PreparedBatch = Vec<(RegionId, Vec<Result<BulkPart>>)>;
 
 impl InFlightWrite {
-    /// Try one private conversion per worker. If the slot is occupied the
-    /// regular post-WAL path retains the rows. Never queue work for a slot.
+    /// Try to convert one batch per worker while its append is pending. If the slot is occupied
+    /// the regular post-WAL path retains the rows. Never queue work for a slot.
+    ///
+    /// The mutations of the batch convert in parallel, as they do after the WAL append. A single
+    /// thread would bound the throughput of a region to its conversion speed.
     fn prepare(&mut self, slots: &Arc<Semaphore>) {
         if self.ticket.is_none() {
             return;
@@ -932,10 +935,33 @@ impl InFlightWrite {
         }
         // A stopped worker drops the handle. Keep the bytes charged and the
         // slot occupied until the last row in the blocking task is released.
-        let charge = self.charge.clone();
-        self.preparation = Some(common_runtime::spawn_blocking_global(move || {
-            let _guard = (permit, charge);
-            jobs.into_iter().map(|(id, build)| (id, build())).collect()
+        let guard = Arc::new((permit, self.charge.clone()));
+        let num_mutations: usize = jobs.iter().map(|(_, (mutations, _))| mutations.len()).sum();
+        let chunk_size = num_mutations.div_ceil(common_stat::get_total_cpu_cores().max(1));
+        let mut tasks = Vec::new();
+        for (id, (mutations, build)) in jobs {
+            let mut mutations = mutations.into_iter().peekable();
+            while mutations.peek().is_some() {
+                let chunk: Vec<_> = mutations.by_ref().take(chunk_size).collect();
+                let (build, guard) = (build.clone(), guard.clone());
+                let task = common_runtime::spawn_blocking_global(move || {
+                    let _guard = guard;
+                    chunk.into_iter().map(build).collect::<Vec<_>>()
+                });
+                tasks.push((id, task));
+            }
+        }
+        self.preparation = Some(common_runtime::spawn_global(async move {
+            let _guard = guard;
+            let mut batch: PreparedBatch = Vec::new();
+            for (id, task) in tasks {
+                let parts = task.await.expect("private part builder failed");
+                match batch.last_mut() {
+                    Some((last, values)) if *last == id => values.extend(parts),
+                    _ => batch.push((id, parts)),
+                }
+            }
+            batch
         }));
     }
 

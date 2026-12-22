@@ -245,9 +245,14 @@ impl RegionWriteCtx {
 
     /// Transfers only the row data and immutable conversion inputs. The worker
     /// retains the notifiers, sequence and choice of installation partition.
+    ///
+    /// Returns the mutations in notifier order and the conversion of one of them.
     pub(crate) fn take_part_builder(
         &mut self,
-    ) -> Option<impl FnOnce() -> Vec<Result<BulkPart>> + use<>> {
+    ) -> Option<(
+        Vec<Mutation>,
+        impl Fn(Mutation) -> Result<BulkPart> + Clone + Send + Sync + 'static + use<>,
+    )> {
         if !matches!(self.provider, Provider::ObjectStore(_))
             || self.failed
             || self.prepared.is_some()
@@ -263,26 +268,22 @@ impl RegionWriteCtx {
         {
             return None;
         }
-        let convert = self.version.memtables.mutable.bulk_converter()?;
+        let convert = Arc::new(self.version.memtables.mutable.bulk_converter()?);
         let metadata = self.version.metadata.clone();
         let mutations = mem::take(&mut self.wal_entry.mutations);
         self.prepared = Some(Vec::new());
         #[cfg(test)]
         let barrier = (self.region_id, self.version_control.clone());
-        Some(move || {
+        let build = move |mutation| {
             #[cfg(test)]
             futures::executor::block_on(test_hooks::pause_before_bulk_install(
                 barrier.0, &barrier.1,
             ));
-            mutations
-                .into_iter()
-                .map(|mutation| {
-                    let kvs = KeyValues::new(&metadata, mutation)
-                        .expect("checked that the mutation has rows");
-                    convert(&kvs)
-                })
-                .collect()
-        })
+            let kvs =
+                KeyValues::new(&metadata, mutation).expect("checked that the mutation has rows");
+            convert(&kvs)
+        };
+        Some((mutations, build))
     }
 
     pub(crate) fn finish_parts(&mut self, parts: Vec<Result<BulkPart>>) {
