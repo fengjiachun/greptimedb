@@ -41,6 +41,9 @@ const MERGED_PART_ROWS: usize = 4096;
 /// The outcome of converting consecutive mutations into one part, with their number.
 pub(crate) type PreparedPart = (usize, Result<BulkPart>);
 
+/// Converts consecutive mutations.
+pub(crate) type PartBuilder = Arc<dyn Fn(Vec<Mutation>) -> Vec<PreparedPart> + Send + Sync>;
+
 /// Reports successful writes after publication. An abandoned write fails its waiter.
 struct WriteNotify {
     /// Error to send to the waiter.
@@ -254,12 +257,7 @@ impl RegionWriteCtx {
     /// retains the notifiers, sequence and choice of installation partition.
     ///
     /// Returns the mutations in notifier order and the conversion of consecutive ones.
-    pub(crate) fn take_part_builder(
-        &mut self,
-    ) -> Option<(
-        Vec<Mutation>,
-        impl Fn(Vec<Mutation>) -> Vec<PreparedPart> + Clone + Send + Sync + 'static + use<>,
-    )> {
+    pub(crate) fn take_part_builder(&mut self) -> Option<(Vec<Mutation>, PartBuilder)> {
         if !matches!(self.provider, Provider::ObjectStore(_))
             || self.failed
             || self.prepared.is_some()
@@ -275,7 +273,7 @@ impl RegionWriteCtx {
         {
             return None;
         }
-        let convert = Arc::new(self.version.memtables.mutable.bulk_converter()?);
+        let convert = self.version.memtables.mutable.bulk_converter()?;
         let metadata = self.version.metadata.clone();
         let mutations = mem::take(&mut self.wal_entry.mutations);
         self.prepared = Some(Vec::new());
@@ -312,7 +310,7 @@ impl RegionWriteCtx {
             }
             parts
         };
-        Some((mutations, build))
+        Some((mutations, Arc::new(build)))
     }
 
     pub(crate) fn finish_parts(&mut self, parts: Vec<PreparedPart>) {
