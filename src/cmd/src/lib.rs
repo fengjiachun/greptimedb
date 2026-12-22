@@ -31,6 +31,8 @@ pub mod flownode;
 pub mod frontend;
 pub mod metasrv;
 pub mod options;
+#[cfg(unix)]
+pub mod oswal_bench;
 pub mod standalone;
 pub mod user;
 
