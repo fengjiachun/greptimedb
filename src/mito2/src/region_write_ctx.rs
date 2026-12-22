@@ -252,7 +252,8 @@ impl RegionWriteCtx {
 
     /// Returns whether the entry is worth encoding on several threads.
     pub(crate) fn encodes_in_parallel(&self) -> bool {
-        matches!(self.provider, Provider::ObjectStore(_)) && self.wal_entry.mutations.len() > 1
+        (matches!(self.provider, Provider::ObjectStore(_)) || crate::worker::lab('x'))
+            && self.wal_entry.mutations.len() > 1
     }
 
     /// Does what [Self::add_wal_entry] does without encoding on the caller's thread.
@@ -588,6 +589,47 @@ impl RegionWriteCtx {
         }
 
         let mutable_memtable = self.version.memtables.mutable.clone();
+
+        // Measurement only: what merging small requests gives Raft Engine.
+        if crate::worker::lab('y')
+            && self.memtable_mutations.is_empty()
+            && let Some(convert) = mutable_memtable.bulk_converter()
+        {
+            let convert = Arc::new(convert);
+            let mut writes = take_mutations(
+                &self.version.metadata,
+                &mut self.wal_entry.mutations,
+                &mut self.wal_notifiers,
+                &mut self.memtable_mutations,
+            )
+            .peekable();
+            let mut tasks = Vec::new();
+            while let Some((notify, first)) = writes.next() {
+                let mut num_rows = first.num_rows();
+                let (mut notifiers, mut group) = (vec![notify], vec![first]);
+                while let Some((notify, next)) =
+                    writes.next_if(|(_, next)| num_rows + next.num_rows() <= MERGED_PART_ROWS)
+                {
+                    num_rows += next.num_rows();
+                    notifiers.push(notify);
+                    group.push(next);
+                }
+                let (mutable, convert) = (mutable_memtable.clone(), convert.clone());
+                let task = common_runtime::spawn_blocking_global(move || {
+                    convert(&group).and_then(|part| mutable.write_prepared(part))
+                });
+                tasks.push((notifiers, task));
+            }
+            for (notifiers, task) in tasks {
+                if let Err(err) = task.await.unwrap() {
+                    let err = Arc::new(err);
+                    for notify in notifiers {
+                        notify.err = Some(err.clone());
+                    }
+                }
+            }
+            return;
+        }
 
         let mut mutations = take_mutations(
             &self.version.metadata,

@@ -950,7 +950,7 @@ struct InFlightWrite {
 type PreparedBatch = Vec<(RegionId, Vec<PreparedPart>)>;
 
 /// Measurement only.
-fn lab(flag: char) -> bool {
+pub(crate) fn lab(flag: char) -> bool {
     static MASK: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| std::env::var("OSWAL_PEAK_MASK").unwrap_or_default());
     MASK.contains(flag)

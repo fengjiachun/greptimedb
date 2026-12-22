@@ -33,6 +33,7 @@ mod handle_remap;
 mod handle_tail_replay;
 mod handle_truncate;
 mod handle_write;
+pub(crate) use handle_write::lab;
 
 #[cfg(test)]
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
