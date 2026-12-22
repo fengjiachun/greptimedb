@@ -8606,6 +8606,41 @@ mod tests {
         store.stop().await.unwrap();
     }
 
+    /// The actor answers from the footer it built at seal while the object is
+    /// encoded, so both must name the same segments and entry ids.
+    #[test]
+    fn test_unencoded_footer_matches_the_encoded_object() {
+        let header = Header {
+            object_seq: 9,
+            epoch: 3,
+            prev: None,
+            reclaim_boundary: 0,
+        };
+        let entries = [(2, 1), (1, 2), (2, 3), (3, 4), (1, 5)]
+            .into_iter()
+            .map(|(table, position)| {
+                Entry::Naive(NaiveEntry {
+                    provider: provider(region(table)),
+                    region_id: region(table),
+                    entry_id: id(9, position),
+                    data: vec![table as u8; 32],
+                })
+            })
+            .collect::<Vec<_>>();
+        let segments = |footer: &[FooterEntry]| {
+            footer
+                .iter()
+                .map(|e| (e.region_id, e.min_entry_id, e.max_entry_id, e.entry_count))
+                .collect::<Vec<_>>()
+        };
+        for releases in [BTreeMap::new(), BTreeMap::from([(region(4), id(8, 1))])] {
+            let early = unencoded_footer(9, &entries, !releases.is_empty());
+            let encoded = encode_batch(header.clone(), entries.clone(), &releases).unwrap();
+            assert_eq!(segments(&encoded.footer), segments(&early));
+            assert_eq!(3 + usize::from(!releases.is_empty()), early.len());
+        }
+    }
+
     #[tokio::test]
     async fn test_store_submitted_batches_complete_in_order_across_objects() {
         let _serialized = SERIALIZED.lock().await;
