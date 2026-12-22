@@ -267,7 +267,7 @@ async fn test_writes_converted_into_one_part_keep_the_last_value() {
         region.version_control.committed_sequence()
     );
     let last = num_writes as f64 - 1.0;
-    let expected = sorted_lines(&format!(
+    let table = format!(
         "\
 +-------+---------+---------------------+
 | tag_0 | field_0 | ts                  |
@@ -278,7 +278,8 @@ async fn test_writes_converted_into_one_part_keep_the_last_value() {
 +-------+---------+---------------------+",
         last - 1.0,
         last,
-    ));
+    );
+    let expected = sorted_lines(&table);
     let written = scan_rows(&engine, region_id).await;
     assert_eq!(expected, sorted_lines(&written));
     reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
