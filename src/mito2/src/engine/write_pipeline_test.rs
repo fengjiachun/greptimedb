@@ -47,8 +47,8 @@ use crate::engine::flush_test::set_write_buffer_size_to_current_usage;
 use crate::engine::lease_test::promote_to_await_leader_lease;
 use crate::engine::listener::{EventListener, FlushCancellationListener, FlushListener};
 use crate::engine::object_store_wal_test::{
-    count_rows, create_region, fence, new_log_store, scan_rows, stored_entry_ids, wait_until,
-    wal_config, wal_options,
+    count_rows, create_region, fence, new_log_store, scan_rows, sorted_lines, stored_entry_ids,
+    wait_until, wal_config, wal_options,
 };
 use crate::engine::staging_test::{enter_staging, first_file, submit_staging_edit};
 use crate::region::MitoRegionRef;
@@ -232,6 +232,49 @@ async fn test_inflight_write_is_invisible_until_durable() {
     assert_eq!(3, write.await.unwrap().unwrap());
     assert_eq!(3, count_rows(&engine, region_id).await);
     assert_eq!(3, region.version_control.committed_sequence());
+}
+
+#[tokio::test]
+async fn test_writes_converted_into_one_part_keep_the_last_value() {
+    let mut env = TestEnv::with_prefix("pipeline-merges").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let worker = engine.inner.workers.worker(region_id);
+
+    log_store.hold_creates();
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let mut writes = vec![put_range(&engine, region_id, &schema, 0, 1)];
+    assert_eq!(1, wait_paused(paused).await);
+    // The worker takes the queued writes as one batch, two of which write the same key and time.
+    for (i, (key, value)) in [("a", 1), ("b", 2), ("a", 3)].into_iter().enumerate() {
+        let rows = rows_of(&schema, build_rows_for_key(key, 7, 8, value));
+        writes.push(put(&engine, region_id, rows, false));
+        wait_until(|| worker.queued_requests() == i + 1).await;
+    }
+    resume.send(()).unwrap();
+    log_store.release_creates();
+    for write in writes {
+        assert_eq!(1, wait_written(write).await);
+    }
+
+    assert_eq!(4, region.version_control.committed_sequence());
+    let expected = sorted_lines(
+        "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| 0     | 0.0     | 1970-01-01T00:00:00 |
+| a     | 3.0     | 1970-01-01T00:00:07 |
+| b     | 2.0     | 1970-01-01T00:00:07 |
++-------+---------+---------------------+",
+    );
+    let written = scan_rows(&engine, region_id).await;
+    assert_eq!(expected, sorted_lines(&written));
+    reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
+    let replayed = scan_rows(&engine, region_id).await;
+    assert_eq!(expected, sorted_lines(&replayed));
 }
 
 #[tokio::test]

@@ -34,20 +34,22 @@ use crate::error::{
     RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
     WorkerStoppedSnafu,
 };
-use crate::memtable::bulk::part::BulkPart;
 use crate::metrics;
 use crate::metrics::{
     WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED,
     WRITE_STALL_TOTAL,
 };
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
-use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
+use crate::region_write_ctx::{PreparedPart, RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
 use crate::sst::FormatType;
 use crate::wal::{Wal, WalTicket};
 use crate::worker::{RegionWorkerLoop, WorkerId};
+
+/// Writes of a worker that may convert at a time while their appends are in flight.
+const MAX_PREPARATIONS: usize = 4;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     /// Takes and handles all write requests. It answers the requests it does not stall or defer
@@ -117,6 +119,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let write = self.inflight_writes.queue.pop_front().unwrap();
         self.apply_write(write, result).await;
         self.apply_ready_writes().await;
+        self.inflight_writes.prepare_waiting();
     }
 
     /// Applies the writes at the front of the queue whose append has completed.
@@ -910,11 +913,12 @@ struct InFlightWrite {
     batches: IntGauge,
 }
 
-type PreparedBatch = Vec<(RegionId, Vec<Result<BulkPart>>)>;
+type PreparedBatch = Vec<(RegionId, Vec<PreparedPart>)>;
 
 impl InFlightWrite {
-    /// Try to convert one batch per worker while its append is pending. If the slot is occupied
-    /// the regular post-WAL path retains the rows. Never queue work for a slot.
+    /// Try to convert the batch while its append is pending. If every slot is occupied the write
+    /// keeps the rows, which convert once a slot is free or after the append. Never queue work
+    /// for a slot.
     ///
     /// The mutations of the batch convert in parallel, as they do after the WAL append. A single
     /// thread would bound the throughput of a region to its conversion speed.
@@ -946,7 +950,7 @@ impl InFlightWrite {
                 let (build, guard) = (build.clone(), guard.clone());
                 let task = common_runtime::spawn_blocking_global(move || {
                     let _guard = guard;
-                    chunk.into_iter().map(build).collect::<Vec<_>>()
+                    build(chunk)
                 });
                 tasks.push((id, task));
             }
@@ -1035,7 +1039,8 @@ impl Drop for Charge {
 /// Writes in flight of a worker, in submission order. Only the worker reads and writes them.
 pub(crate) struct InFlightWrites {
     queue: VecDeque<InFlightWrite>,
-    preparation_slot: Arc<Semaphore>,
+    /// Bounds the writes whose rows and converted parts are both in memory.
+    preparation_slots: Arc<Semaphore>,
     worker_id: WorkerId,
     /// Estimated size of the writes in flight in all workers of the engine.
     engine_bytes: Arc<AtomicUsize>,
@@ -1057,7 +1062,7 @@ impl InFlightWrites {
             engine_bytes,
             batches,
             retry_stalled: false,
-            preparation_slot: Arc::new(Semaphore::new(1)),
+            preparation_slots: Arc::new(Semaphore::new(MAX_PREPARATIONS)),
         }
     }
 
@@ -1079,7 +1084,7 @@ impl InFlightWrites {
         charge: Charge,
     ) {
         self.batches.inc();
-        let mut write = InFlightWrite {
+        let write = InFlightWrite {
             region_ctxs,
             ticket,
             submitted_at,
@@ -1089,9 +1094,20 @@ impl InFlightWrites {
             batches: self.batches.clone(),
         };
 
-        write.prepare(&self.preparation_slot);
-
         self.queue.push_back(write);
+        self.prepare_waiting();
+    }
+
+    /// Starts to convert the oldest writes that no job has taken while a slot is free.
+    fn prepare_waiting(&mut self) {
+        for write in &mut self.queue {
+            if self.preparation_slots.available_permits() == 0 {
+                return;
+            }
+            if write.preparation.is_none() {
+                write.prepare(&self.preparation_slots);
+            }
+        }
     }
 
     /// Waits for the append of the front write, and stays pending while the queue is empty.
@@ -1634,6 +1650,85 @@ pub(crate) mod tests {
         (ctx, rx)
     }
 
+    /// The writes of a batch convert on several threads. Each keeps its own result.
+    #[tokio::test]
+    async fn test_object_wal_parallel_conversion_keeps_write_results() {
+        use crate::memtable::bulk::BulkMemtableBuilder;
+
+        let id = RegionId::new(1, 1);
+        let vc = Arc::new(
+            VersionControlBuilder::new()
+                .set_memtable_builder(Arc::new(BulkMemtableBuilder::default()))
+                .build(),
+        );
+        let provider = Provider::object_store_provider(id, "wal".to_string());
+        let (mut ctx, first) = ctx_with_provider(id, &vc, provider, false);
+        let mut waiters = vec![first];
+        // More writes than threads, so some of them share a task.
+        let num_writes = 2 * common_stat::get_total_cpu_cores() + 3;
+        let bad = num_writes / 2;
+        for i in 1..num_writes {
+            // The tag is a string, so an integer fails the conversion of its write.
+            let tag = if i == bad {
+                ValueData::I64Value(0)
+            } else {
+                ValueData::StringValue("a".to_string())
+            };
+            let (tx, rx) = oneshot::channel();
+            ctx.push_mutation(
+                OpType::Put as i32,
+                Some(Rows {
+                    schema: vec![
+                        time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+                        tag_column_schema("tag_0", ColumnDataType::String),
+                    ],
+                    rows: vec![Row {
+                        values: vec![
+                            ts_ms_value(i as i64),
+                            api::v1::Value {
+                                value_data: Some(tag),
+                            },
+                        ],
+                    }],
+                }),
+                None,
+                OptionOutputTx::from(tx),
+                None,
+                false,
+            );
+            waiters.push(rx);
+        }
+        let mut contexts = HashMap::from([(id, ctx)]);
+        let wal = Wal::new(Arc::new(MockLogStore::default()));
+        let ticket = submit_ticket(&wal, &mut contexts).await;
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let mut writes = InFlightWrites::new(
+            7,
+            bytes.clone(),
+            IntGauge::new("test_wait_depth", "test").unwrap(),
+        );
+        writes.push_back(
+            contexts,
+            Some(ticket),
+            Instant::now(),
+            Charge::new(Vec::new(), bytes),
+        );
+        let result = writes.wait_front().await.unwrap();
+        let mut write = writes.queue.pop_front().unwrap();
+        let mut contexts = std::mem::take(&mut write.region_ctxs);
+        assert!(complete_wal(result, &mut contexts));
+        let mut ctx = contexts.remove(&id).unwrap();
+        ctx.write_memtables().await;
+        drop(ctx);
+        for (i, waiter) in waiters.into_iter().enumerate() {
+            assert_eq!(i != bad, waiter.await.unwrap().is_ok(), "write {i}");
+        }
+        assert_eq!(
+            num_writes as u64 - 1,
+            vc.current().version.memtables.num_rows()
+        );
+    }
+
     #[tokio::test]
     async fn test_cancelled_submit_cannot_acknowledge_a_write() {
         let id = RegionId::new(1, 1);
@@ -2115,7 +2210,7 @@ pub(crate) mod tests {
         let mut barrier =
             crate::region_write_ctx::test_hooks::arm_bulk_install_barrier(id, vc.clone());
         let mut pending = Vec::new();
-        for retained in [0, 1] {
+        for retained in [vec![0; MAX_PREPARATIONS], vec![1]].concat() {
             let provider = Provider::object_store_provider(id, "wal".to_string());
             let (ctx, rx) = ctx_with_provider(id, &vc, provider, false);
             let mut contexts = HashMap::from([(id, ctx)]);
@@ -2141,7 +2236,7 @@ pub(crate) mod tests {
             }
             assert!(writes.wait_front().now_or_never().is_none());
         }
-        assert_eq!(2, batches.get());
+        assert_eq!(MAX_PREPARATIONS as i64 + 1, batches.get());
         assert_eq!(0, vc.committed_sequence());
 
         let (tx, mut first_rx) = pending.remove(0);
@@ -2157,8 +2252,8 @@ pub(crate) mod tests {
         for (_tx, mut rx) in pending {
             assert!(rx.try_recv().unwrap().is_err());
         }
-        // Only the first write's Charge and the test still own engine_bytes.
-        assert_eq!(2, Arc::strong_count(&bytes));
+        // Only the Charges of the converting writes and the test still own engine_bytes.
+        assert_eq!(MAX_PREPARATIONS + 1, Arc::strong_count(&bytes));
         barrier.release();
         tokio::time::timeout(Duration::from_secs(5), async {
             while Arc::strong_count(&bytes) != 1 {

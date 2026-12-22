@@ -245,21 +245,25 @@ impl TimePartitions {
         }
     }
 
-    /// Builds a private part without choosing or changing any time partition.
-    pub(crate) fn bulk_converter(&self) -> Option<impl Fn(&KeyValues) -> Result<BulkPart> + use<>> {
+    /// Builds a private part from writes without choosing or changing any time partition.
+    pub(crate) fn bulk_converter(
+        &self,
+    ) -> Option<impl Fn(&[KeyValues]) -> Result<BulkPart> + use<>> {
         let bulk_schema = self.bulk_schema.clone()?;
         let metadata = self.metadata.clone();
         let codec = self.primary_key_codec.clone();
-        Some(move |kvs: &KeyValues| {
+        Some(move |writes: &[KeyValues]| {
             let mut converter = BulkPartConverter::new(
                 &metadata,
                 bulk_schema.clone(),
-                kvs.num_rows(),
+                writes.iter().map(|kvs| kvs.num_rows()).sum(),
                 codec.clone(),
                 // Always store primary keys for bulk mode.
                 true,
             );
-            converter.append_key_values(kvs)?;
+            for kvs in writes {
+                converter.append_key_values(kvs)?;
+            }
             converter.convert()
         })
     }
@@ -269,7 +273,7 @@ impl TimePartitions {
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(convert) = self.bulk_converter() {
-            return self.write_bulk_inner(convert(kvs)?);
+            return self.write_bulk_inner(convert(std::slice::from_ref(kvs))?);
         }
 
         // Get all parts.
