@@ -102,6 +102,8 @@ fn main() -> Result<()> {
 
 #[cfg(not(debug_assertions))]
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    cmd::oswal_bench::hook();
     let cli = Command::parse();
     let daemon_options = maybe_daemonize(&cli)?;
 
