@@ -41,8 +41,12 @@ const MERGED_PART_ROWS: usize = 4096;
 /// The outcome of converting consecutive mutations into one part, with their number.
 pub(crate) type PreparedPart = (usize, Result<BulkPart>);
 
-/// Converts consecutive mutations.
-pub(crate) type PartBuilder = Arc<dyn Fn(Vec<Mutation>) -> Vec<PreparedPart> + Send + Sync>;
+/// Returns false if a timestamp of the part is close enough to a limit of its type that no time
+/// partition may be able to hold it, which fails the installation of the part.
+fn has_usual_timestamps(part: &BulkPart) -> bool {
+    let usual = i64::MIN / 2..=i64::MAX / 2;
+    usual.contains(&part.min_timestamp) && usual.contains(&part.max_timestamp)
+}
 
 /// Reports successful writes after publication. An abandoned write fails its waiter.
 struct WriteNotify {
@@ -255,9 +259,9 @@ impl RegionWriteCtx {
 
     /// Transfers only the row data and immutable conversion inputs. The worker
     /// retains the notifiers, sequence and choice of installation partition.
-    ///
-    /// Returns the mutations in notifier order and the conversion of consecutive ones.
-    pub(crate) fn take_part_builder(&mut self) -> Option<(Vec<Mutation>, PartBuilder)> {
+    pub(crate) fn take_part_builder(
+        &mut self,
+    ) -> Option<impl FnOnce() -> Vec<PreparedPart> + use<>> {
         if !matches!(self.provider, Provider::ObjectStore(_))
             || self.failed
             || self.prepared.is_some()
@@ -279,7 +283,7 @@ impl RegionWriteCtx {
         self.prepared = Some(Vec::new());
         #[cfg(test)]
         let barrier = (self.region_id, self.version_control.clone());
-        let build = move |mutations: Vec<Mutation>| {
+        Some(move || {
             #[cfg(test)]
             futures::executor::block_on(test_hooks::pause_before_bulk_install(
                 barrier.0, &barrier.1,
@@ -300,17 +304,16 @@ impl RegionWriteCtx {
                     num_rows += next.num_rows();
                     group.push(next);
                 }
-                match convert(&group) {
+                let part = convert(&group);
+                if group.len() > 1 && !part.as_ref().is_ok_and(has_usual_timestamps) {
                     // Only the mutations at fault fail.
-                    Err(_) if group.len() > 1 => {
-                        parts.extend(group.chunks(1).map(|kvs| (1, convert(kvs))))
-                    }
-                    part => parts.push((group.len(), part)),
+                    parts.extend(group.chunks(1).map(|kvs| (1, convert(kvs))));
+                } else {
+                    parts.push((group.len(), part));
                 }
             }
             parts
-        };
-        Some((mutations, Arc::new(build)))
+        })
     }
 
     pub(crate) fn finish_parts(&mut self, parts: Vec<PreparedPart>) {
@@ -423,12 +426,16 @@ impl RegionWriteCtx {
             .as_ref()
             .map(|_| mutable_memtable.decoded_bytes());
         if let Some(parts) = self.prepared.take() {
-            let mut notifiers = self.wal_notifiers.iter_mut();
+            let mut notifiers = self.wal_notifiers.as_mut_slice();
             for (num_mutations, part) in parts {
-                let written = part.and_then(|part| mutable_memtable.write_prepared(part));
-                let err = written.err().map(Arc::new);
-                for notify in notifiers.by_ref().take(num_mutations) {
-                    notify.err = err.clone();
+                let (group, rest) = notifiers.split_at_mut(num_mutations);
+                notifiers = rest;
+                // A waiter may have an error already, which a successful write must not clear.
+                if let Err(err) = part.and_then(|part| mutable_memtable.write_prepared(part)) {
+                    let err = Arc::new(err);
+                    for notify in group {
+                        notify.err = Some(err.clone());
+                    }
                 }
             }
         } else if self.needs_sequence_order() {
