@@ -79,12 +79,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .into_iter()
             .filter_map(|region_id| self.regions.get_region(region_id))
             .collect();
-        while let Some(len) = self.split_for_object_wal(write_requests) {
-            let rest = write_requests.split_off(len);
-            self.submit_write_requests(write_requests, &mut Vec::new(), true)
-                .await;
-            *write_requests = rest;
-        }
         self.submit_write_requests(write_requests, bulk_requests, true)
             .await;
         self.apply_ready_writes().await;
@@ -95,15 +89,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Returns how many of the first requests to append to an object store WAL together, if there
     /// are more. The WAL uploads several appends at a time, but each of them in one upload.
     fn split_for_object_wal(&self, requests: &[SenderWriteRequest]) -> Option<usize> {
-        let region = self.regions.get_region(requests.first()?.request.region_id)?;
-        if !matches!(region.provider, Provider::ObjectStore(_)) {
-            return None;
-        }
         let sizes = requests
             .iter()
             .map(|sender_req| sender_req.request.estimated_size());
         let len = append_len(sizes);
-        (len < requests.len()).then_some(len)
+        let uses_object_wal = |sender_req: &SenderWriteRequest| {
+            let region = self.regions.get_region(sender_req.request.region_id);
+            region.is_some_and(|region| matches!(region.provider, Provider::ObjectStore(_)))
+        };
+        (len < requests.len() && requests.iter().any(uses_object_wal)).then_some(len)
     }
 
     /// Waits for every write in flight and applies them in submission order. The worker calls
@@ -214,6 +208,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
 
+        while let Some(len) = self.split_for_object_wal(write_requests) {
+            let rest = write_requests.split_off(len);
+            self.submit_batch(write_requests, &mut Vec::new()).await;
+            *write_requests = rest;
+        }
+        self.submit_batch(write_requests, bulk_requests).await;
+    }
+
+    /// Submits the WAL entries of requests that neither stall nor exceed a memory limit.
+    async fn submit_batch(
+        &mut self,
+        write_requests: &mut Vec<SenderWriteRequest>,
+        bulk_requests: &mut Vec<SenderBulkRequest>,
+    ) {
         // Prepare write context.
         let (mut region_ctxs, region_bytes) = {
             let _timer = WRITE_STAGE_ELAPSED

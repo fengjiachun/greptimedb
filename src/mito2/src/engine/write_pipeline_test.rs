@@ -270,6 +270,37 @@ async fn test_worker_splits_large_queued_writes_into_appends() {
     assert_eq!(6, count_rows(&engine, region_id).await);
 }
 
+/// Stalled writes go into appends of the same size once they go on.
+#[tokio::test]
+async fn test_worker_splits_large_stalled_writes_into_appends() {
+    let mut env = TestEnv::with_prefix("pipeline-splits-stalled").await;
+    let config = MitoConfig {
+        global_write_buffer_size: ReadableSize::mb(1),
+        global_write_buffer_reject_size: ReadableSize::gb(1),
+        ..Default::default()
+    };
+    let (engine, log_store) = new_engine(&mut env, config).await;
+    let (region_id, filler) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (_, schema) = create_region(&engine, region_id).await;
+    create_region(&engine, filler).await;
+    let rows = rows_of(&schema, build_rows(0, 40_000));
+    put(&engine, filler, rows, true).await.unwrap().unwrap();
+    let mut writes = Vec::new();
+    for i in 0..3 {
+        let rows = build_rows_for_key(&i.to_string().repeat(5 << 20), i, i + 1, i);
+        writes.push(put(&engine, region_id, rows_of(&schema, rows), false));
+        wait_until(|| engine.stalling_count(region_id) == i as i64 + 1).await;
+    }
+
+    flush(&engine, filler).await.unwrap().unwrap();
+    for write in writes {
+        assert_eq!(1, wait_written(write).await);
+    }
+    assert_eq!(3, count_rows(&engine, region_id).await);
+    // An append has one entry of the region.
+    assert_eq!(3, stored_entry_ids(&log_store, region_id).await.len());
+}
+
 #[tokio::test]
 async fn test_worker_submits_while_a_write_is_in_flight() {
     let mut env = TestEnv::with_prefix("pipeline-admits").await;
