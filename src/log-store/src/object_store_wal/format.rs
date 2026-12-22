@@ -30,8 +30,9 @@ const FORMAT_VERSION: u16 = 1;
 // A v1 reader must reject the entire object at open, even when it skips
 // corrupt data segments. Only objects containing an LZ4 block use v2.
 const BLOCK_VERSION: u16 = 2;
-const MIN_BLOCK_LEN: usize = 8 * 1024;
-const MAX_BLOCK_LEN: usize = 16 * 1024 * 1024;
+const MIN_COMPRESSED_LEN: usize = 8 * 1024;
+/// Raw bytes an LZ4 block holds. Only the last block of a segment is shorter.
+const BLOCK_LEN: usize = 4 * 1024 * 1024;
 /// Predecessor sequence recorded for an object that starts a chain. Object
 /// sequences stay below `OBJECT_SEQ_LIMIT`, so it never names an object.
 const NO_PREDECESSOR: u64 = u64::MAX;
@@ -217,25 +218,36 @@ pub(crate) fn encode_object(header: Header, records: &[Record]) -> Result<Encode
     })
 }
 
-/// A zero entry count cannot occur in a v1 segment. It introduces a block
-/// with the raw length and checksum followed by the compressed v1 segment.
+/// A zero entry count cannot occur in a v1 segment. It introduces the raw
+/// length and checksum of the v1 segment, then an LZ4 block for each
+/// [`BLOCK_LEN`] bytes of it, preceded by the stored length of the block.
 /// Footer offsets and CRCs always describe the bytes stored in the object.
 fn compress_segment(output: &mut BytesMut, start: usize) -> bool {
     let segment = &output[start..];
-    let length = segment.len();
-    if !(MIN_BLOCK_LEN..=MAX_BLOCK_LEN).contains(&length) {
+    let Ok(length) = u32::try_from(segment.len()) else {
+        return false;
+    };
+    if segment.len() < MIN_COMPRESSED_LEN {
         return false;
     }
-    let block = lz4_flex::block::compress(segment);
-    if block.len() + SEGMENT_HEADER_LEN + 8 > length * 85 / 100 {
-        return false;
+    let mut blocks = Vec::new();
+    let mut raw_len = 0;
+    for raw in segment.chunks(BLOCK_LEN) {
+        let block = lz4_flex::block::compress(raw);
+        blocks.put_u32(block.len() as u32);
+        blocks.put_slice(&block);
+        raw_len += raw.len();
+        // Stop at the first block that takes the ratio over the limit.
+        if blocks.len() + SEGMENT_HEADER_LEN + 8 > raw_len * 85 / 100 {
+            return false;
+        }
     }
     let checksum = crc32fast::hash(segment);
     output.truncate(start + 8);
     output.put_u32(0);
-    output.put_u32(length as u32);
+    output.put_u32(length);
     output.put_u32(checksum);
-    output.put_slice(&block);
+    output.put_slice(&blocks);
     true
 }
 
@@ -540,19 +552,32 @@ fn decompress_segment(bytes: &[u8], expected: RegionId) -> Result<Vec<u8>> {
     );
     let len = reader.u32("block")? as usize;
     let checksum = reader.u32("block")?;
-    let block = reader.take(reader.remaining_len(), "block")?;
+    // LZ4 expands a byte to at most 255 bytes.
     ensure!(
-        (MIN_BLOCK_LEN..=MAX_BLOCK_LEN).contains(&len) && len <= block.len().saturating_mul(256),
+        len >= MIN_COMPRESSED_LEN && len <= reader.remaining_len().saturating_mul(256),
         CorruptedWalObjectSnafu {
             reason: format!("invalid decoded block length {len}"),
         }
     );
     let mut raw = vec![0; len];
-    let decoded = lz4_flex::block::decompress_into(block, &mut raw);
+    for output in raw.chunks_mut(BLOCK_LEN) {
+        let stored_len = reader.u32("block")? as usize;
+        let block = reader.take(stored_len, "block")?;
+        let decoded = lz4_flex::block::decompress_into(block, output);
+        ensure!(
+            matches!(decoded, Ok(n) if n == output.len()),
+            CorruptedWalObjectSnafu {
+                reason: format!(
+                    "invalid LZ4 block of region {expected}, expected {} bytes",
+                    output.len()
+                ),
+            }
+        );
+    }
     ensure!(
-        matches!(decoded, Ok(n) if n == len),
+        reader.remaining_len() == 0,
         CorruptedWalObjectSnafu {
-            reason: format!("invalid LZ4 block of region {expected}, expected {len} bytes"),
+            reason: format!("trailing bytes after the blocks of region {expected}"),
         }
     );
     let actual = crc32fast::hash(&raw);
@@ -1246,6 +1271,9 @@ mod tests {
             .collect::<Vec<_>>();
         let encoded = encode_object(header(), &records).unwrap();
         assert_eq!([0, 2], encoded.bytes[8..10]);
+        if let Ok(path) = std::env::var("WRITE_LZ4_FIXTURE") {
+            std::fs::write(path, &encoded.bytes).unwrap();
+        }
         assert_eq!(&fixture[..], encoded.bytes.as_ref());
         let decoded = decode_object(fixture).unwrap();
         assert_eq!(header(), decoded.header);
@@ -1274,6 +1302,11 @@ mod tests {
             decode_segment(&broken, &entry),
             "decoded block checksum mismatch",
         );
+        broken.copy_from_slice(block);
+        broken.extend_from_slice(b"x");
+        entry.segment_len = broken.len() as u64;
+        entry.segment_crc32 = crc32fast::hash(&broken);
+        assert_corrupted(decode_segment(&broken, &entry), "trailing bytes");
         let short = &block[..19];
         entry.segment_len = short.len() as u64;
         entry.segment_crc32 = crc32fast::hash(short);
@@ -1291,8 +1324,9 @@ mod tests {
             (noisy, 1),
             (vec![7; 8192 - 25], 1),
             (vec![7; 8192 - 24], 2),
-            (vec![7; (16 << 20) - 24], 2),
-            (vec![7; (16 << 20) - 23], 1),
+            (vec![7; BLOCK_LEN - 24], 2),
+            (vec![7; BLOCK_LEN - 23], 2),
+            (vec![7; 5 * BLOCK_LEN], 2),
         ] {
             let record = Record {
                 payload: Bytes::from(payload),
