@@ -2319,7 +2319,8 @@ impl Actor {
             return false;
         };
 
-        let size = self.open_batch.estimated_bytes();
+        // An object with only release records holds the budget too.
+        let size = self.open_batch.estimated_bytes().max(1);
         let (entries, first_admitted_at) = self.open_batch.seal();
         let header = Header {
             object_seq,
@@ -2506,9 +2507,13 @@ impl Actor {
             let encoded = match unencoded {
                 None => None,
                 Some(batch) => {
+                    let entry_count = batch.entries.len();
                     let encode = move || encode_batch(batch.header, batch.entries, &batch.releases);
                     match tokio::task::spawn_blocking(encode).await {
                         Ok(Ok(encoded)) => {
+                            METRIC_OBJECT_STORE_WAL_OBJECT_BYTES
+                                .observe(encoded.bytes.len() as f64);
+                            METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
                             bytes = encoded.bytes.clone();
                             Some(encoded)
                         }
@@ -2589,14 +2594,6 @@ impl Actor {
             return;
         };
         if let Some(encoded) = encoded {
-            let entry_count = encoded
-                .footer
-                .iter()
-                .filter(|segment| segment.region_id != RELEASE_REGION_ID)
-                .map(|segment| segment.entry_count)
-                .sum::<u32>();
-            METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.observe(encoded.bytes.len() as f64);
-            METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
             let batch = &mut self.sealed[index];
             batch.size = encoded.bytes.len();
             batch.bytes = encoded.bytes;
