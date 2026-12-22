@@ -1629,6 +1629,12 @@ pub(crate) mod tests {
     async fn test_object_wal_merged_conversion_keeps_write_results() {
         let tag = ValueData::StringValue("a".to_string());
         assert_eq!((1, true), convert_with_good_writes(2, tag.clone()).await);
+        // Three days later than the other writes, in another time partition.
+        let later = 3 * 24 * 3600 * 1000;
+        assert_eq!(
+            (1, true),
+            convert_with_good_writes(later, tag.clone()).await
+        );
         // No time partition can hold the timestamp, which fails the installation of the write.
         assert_eq!((4, false), convert_with_good_writes(i64::MIN, tag).await);
         // The tag is a string, so an integer fails the conversion of the write.
@@ -1687,8 +1693,10 @@ pub(crate) mod tests {
         }
         let ok = results.remove(2);
         assert_eq!(vec![true; 3], results);
-        let num_rows = vc.current().version.memtables.num_rows();
-        assert_eq!(3 + u64::from(ok), num_rows);
+        let version = vc.current().version;
+        assert_eq!(3 + u64::from(ok), version.memtables.num_rows());
+        let memtables = version.memtables.list_memtables();
+        assert!(memtables.iter().all(|memtable| !memtable.is_empty()));
         (num_parts, ok)
     }
 

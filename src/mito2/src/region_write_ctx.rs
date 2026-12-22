@@ -268,15 +268,17 @@ impl RegionWriteCtx {
             || !self.memtable_mutations.is_empty()
             || !self.bulk_parts.is_empty()
             || self.needs_sequence_order()
-            || self
-                .wal_entry
-                .mutations
-                .iter()
-                .any(|m| m.rows.as_ref().is_none_or(|rows| rows.rows.is_empty()))
         {
             return None;
         }
         let convert = self.version.memtables.mutable.bulk_converter()?;
+        let mutations = &self.wal_entry.mutations;
+        if mutations
+            .iter()
+            .any(|m| m.rows.as_ref().is_none_or(|rows| rows.rows.is_empty()))
+        {
+            return None;
+        }
         let metadata = self.version.metadata.clone();
         let mutations = mem::take(&mut self.wal_entry.mutations);
         self.prepared = Some(Vec::new());
