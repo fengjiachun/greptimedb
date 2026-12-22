@@ -93,7 +93,7 @@ const MAX_DURABLE_DESCRIPTORS: usize = 1 << 20;
 /// Pending entry buffers per durable writer. A single legal region can
 /// carry up to 2^20 - 1 entries (80 MiB of descriptors on 64-bit hosts).
 const MAX_PENDING_APPEND_BYTES: usize = 128 * 1024 * 1024;
-const MAX_IN_FLIGHT_CREATES: usize = 4;
+const MAX_IN_FLIGHT_CREATES: usize = 16;
 const MAX_IN_FLIGHT_DELETES: usize = 4;
 /// Delay before retrying a transiently failed enqueued create, and the initial
 /// delay for retained releases after a durable rollback.
