@@ -2290,6 +2290,8 @@ dependencies = [
  "mito-codec",
  "mito2",
  "moka",
+ "nix 0.30.1",
+ "num_cpus",
  "object-store",
  "object_store",
  "object_store_opendal",

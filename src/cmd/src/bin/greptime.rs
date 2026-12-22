@@ -100,8 +100,27 @@ fn main() -> Result<()> {
         .expect("Couldn't join on the associated thread")
 }
 
+/// Benchmark-only switch: `OSWAL_BENCH_CPUS=0-3,16-19` pins the process to those CPUs before any
+/// runtime starts, so thread counts follow the pinned CPUs and the load client keeps the rest.
+#[cfg(target_os = "linux")]
+fn pin_benchmark_cpus() {
+    let Ok(list) = std::env::var("OSWAL_BENCH_CPUS") else {
+        return;
+    };
+    let mut cpus = nix::sched::CpuSet::new();
+    for range in list.split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+        (first..=last).for_each(|cpu| cpus.set(cpu).unwrap());
+    }
+    nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &cpus).unwrap();
+    println!("OSWAL_BENCH_CPUS={list}, {} CPUs", num_cpus::get());
+}
+
 #[cfg(not(debug_assertions))]
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    pin_benchmark_cpus();
     let cli = Command::parse();
     let daemon_options = maybe_daemonize(&cli)?;
 
