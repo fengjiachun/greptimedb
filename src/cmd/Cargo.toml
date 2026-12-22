@@ -50,6 +50,7 @@ workspace = true
 api.workspace = true
 async-trait.workspace = true
 auth.workspace = true
+bytes.workspace = true
 cache.workspace = true
 catalog.workspace = true
 clap.workspace = true
@@ -116,6 +117,7 @@ sqlparser.workspace = true
 standalone.workspace = true
 store-api.workspace = true
 tokio.workspace = true
+tonic.workspace = true
 toml.workspace = true
 tracing-appender.workspace = true
 
@@ -127,6 +129,10 @@ pprof = { version = "0.15", features = [
 
 [target.'cfg(not(windows))'.dependencies]
 tikv-jemallocator = "0.7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["sched"] }
+num_cpus.workspace = true
 
 [dev-dependencies]
 api.workspace = true
