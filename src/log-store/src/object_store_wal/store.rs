@@ -1875,8 +1875,6 @@ struct Actor {
     /// Whether this actor is counted as lacking I/O permission, even when idle.
     io_permission_unavailable: bool,
     command_rx: mpsc::Receiver<Command>,
-    /// Closed once the store is poisoned: a create that never ends may hold
-    /// the budget an append waits for.
     append_budget: Arc<Semaphore>,
     append_rx: mpsc::Receiver<QueuedAppend>,
     ack_mode: AckMode,
@@ -2379,8 +2377,7 @@ impl Actor {
         if self.next_object_seq.is_none() {
             // The batch takes the last representable sequence: it is created
             // and acknowledged, but no later batch can be allocated one.
-            set_terminal(
-                &self.terminal_error,
+            self.end_admission(
                 WalObjectSequenceExhaustedSnafu {
                     last_object_seq: object_seq,
                 }
@@ -2920,6 +2917,15 @@ impl Actor {
         *entry_id = (*entry_id).max(release.entry_id);
     }
 
+    /// Records `error` as terminal and wakes the appends that wait for the
+    /// budget, which a create that never ends may hold. Returns the recorded
+    /// error.
+    fn end_admission(&self, error: Error) -> Arc<Error> {
+        let error = set_terminal(&self.terminal_error, error);
+        self.append_budget.close();
+        error
+    }
+
     /// Records `error` as terminal and fails every waiter that is not
     /// acknowledged with it, or with the stopped error if the store was
     /// stopped meanwhile. Creates in flight run to completion, but their
@@ -2928,8 +2934,7 @@ impl Actor {
     /// and acknowledgement; in the `enqueued` mode the acknowledged backlog is
     /// discarded and `stop` reports it. Returns the recorded error.
     fn poison(&mut self, error: Error) -> Arc<Error> {
-        let error = set_terminal(&self.terminal_error, error);
-        self.append_budget.close();
+        let error = self.end_admission(error);
         let stopped = self.is_stopped();
         let releases_lost = !self.pending_releases.is_empty()
             || self.sealed.iter().any(|batch| !batch.releases.is_empty());
@@ -8835,6 +8840,15 @@ mod tests {
         wait_until(|| charged() == 0).await;
     }
 
+    /// An entry that leaves no room in the append budget for another one.
+    fn half_budget_entry(store: &ObjectStoreLogStore, region_id: RegionId) -> Entry {
+        let mut data = Vec::with_capacity(MAX_PENDING_APPEND_BYTES / 2);
+        data.push(1);
+        store
+            .entry(data, 0, region_id, &provider(region_id))
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn test_poison_fails_an_append_that_waits_for_the_budget() {
         let _serialized = SERIALIZED.lock().await;
@@ -8845,22 +8859,12 @@ mod tests {
         put_foreign(&object_store, 1, 1).await;
         let conflicting = spawn_append_batch(&store, vec![entry(&store, region_id, "a1")]);
         let (_, conflicting_create) = next_parked_operation(&mut parked).await;
-        let mut data = Vec::with_capacity(MAX_PENDING_APPEND_BYTES / 2);
-        data.push(1);
-        let large = store
-            .entry(data, 0, region_id, &provider(region_id))
-            .unwrap();
-        let large = spawn_append_batch(&store, vec![large]);
-        let (_, _large_create) = next_parked_operation(&mut parked).await;
-        let mut data = Vec::with_capacity(MAX_PENDING_APPEND_BYTES / 2);
-        data.push(2);
-        let waiting = store
-            .entry(data, 0, region_id, &provider(region_id))
-            .unwrap();
-        let mut waiting = store.submit_batch(vec![waiting]);
+        let large = spawn_append_batch(&store, vec![half_budget_entry(&store, region_id)]);
+        let (_, large_create) = next_parked_operation(&mut parked).await;
+        let mut waiting = store.submit_batch(vec![half_budget_entry(&store, region_id)]);
         assert!(futures::poll!(&mut waiting).is_pending());
 
-        // The create of the large append never ends and keeps its budget.
+        // The create of the large append is parked and keeps its budget.
         conflicting_create.send(true).unwrap();
         for append in [conflicting, large] {
             timeout(WAIT, append).await.unwrap().unwrap().unwrap_err();
@@ -8872,6 +8876,8 @@ mod tests {
             matches!(unwrap_shared(&error), Error::WalObjectConflict { .. }),
             "unexpected error: {error:?}"
         );
+        large_create.send(true).unwrap();
+        store.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -9277,6 +9283,41 @@ mod tests {
                 "unexpected error: {error:?}"
             );
         }
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_last_sequence_fails_an_append_that_waits_for_the_budget() {
+        let _serialized = SERIALIZED.lock().await;
+        let object_store = memory_store();
+        let last = OBJECT_SEQ_LIMIT - 1;
+        put_object(&object_store, last - 2, region(1), &[id(last - 2, 1)]).await;
+        let store = open(object_store, &manual()).await;
+        store.hold_creates();
+        let admitted = store
+            .submit_batch(vec![half_budget_entry(&store, region(1))])
+            .await
+            .unwrap();
+        let mut waiting = store.submit_batch(vec![half_budget_entry(&store, region(1))]);
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        store.wait_for_admitted_appends(1).await.unwrap();
+        // The admitted append takes the last sequence and keeps the budget
+        // while its create is held.
+        assert!(inspect_actor(&store, |actor| actor.flush_open_batch()).await);
+        let Err(error) = timeout(WAIT, waiting).await.unwrap() else {
+            panic!("no sequence is left for the append");
+        };
+        assert!(
+            matches!(
+                unwrap_shared(&error),
+                Error::WalObjectSequenceExhausted { .. }
+            ),
+            "unexpected error: {error:?}"
+        );
+        store.release_creates();
+        let response = timeout(WAIT, admitted).await.unwrap().unwrap();
+        assert_eq!(id(last, 1), response.last_entry_ids[&region(1)]);
         store.stop().await.unwrap();
     }
 
