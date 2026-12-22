@@ -44,8 +44,7 @@ pub(crate) type PreparedPart = (usize, Result<BulkPart>);
 /// Returns false if a timestamp of the part is close enough to a limit of its type that no time
 /// partition may be able to hold it, which fails the installation of the part.
 fn has_usual_timestamps(part: &BulkPart) -> bool {
-    let usual = i64::MIN / 2..=i64::MAX / 2;
-    usual.contains(&part.min_timestamp) && usual.contains(&part.max_timestamp)
+    i64::MIN / 2 < part.min_timestamp && part.max_timestamp < i64::MAX / 2
 }
 
 /// Reports successful writes after publication. An abandoned write fails its waiter.
