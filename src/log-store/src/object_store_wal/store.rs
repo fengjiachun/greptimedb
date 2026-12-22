@@ -16136,9 +16136,10 @@ mod tests {
                 Counters {
                     created_objects: 4,
                     seal_to_durable: 4,
-                    sealed_objects: 5,
-                    object_bytes: 5 * one_entry_object(),
-                    object_entries: 5,
+                    // The dropped batch was sealed but never encoded.
+                    sealed_objects: 4,
+                    object_bytes: 4 * one_entry_object(),
+                    object_entries: 4,
                     acknowledged_appends: 4,
                     reads: 1,
                     ..Counters::default()
