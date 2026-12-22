@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 #[cfg(any(test, feature = "testing"))]
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ use store_api::logstore::{
     SendableEntryStream, SendableRegionEntryStream,
 };
 use store_api::storage::RegionId;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::error::{
@@ -172,7 +172,8 @@ pub struct ObjectStoreLogStore {
     /// standalone stores and installed by a metasrv-controlled datanode.
     io_permit: IoPermitSlot,
     command_tx: mpsc::Sender<Command>,
-    pending_append_bytes: Arc<AtomicUsize>,
+    /// Bytes the appends without an answer may hold.
+    append_budget: Arc<Semaphore>,
     append_tx: mpsc::Sender<QueuedAppend>,
     #[cfg(any(test, feature = "testing"))]
     admitted_appends: watch::Receiver<usize>,
@@ -536,7 +537,7 @@ impl ObjectStoreLogStore {
             stopped,
             io_permit,
             command_tx,
-            pending_append_bytes: Arc::default(),
+            append_budget: Arc::new(Semaphore::new(MAX_PENDING_APPEND_BYTES)),
             append_tx,
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_rx,
@@ -777,20 +778,23 @@ impl ObjectStoreLogStore {
             let requested = entries.capacity() * size_of::<Entry>()
                 + entries.iter().map(buffer_bytes).sum::<usize>();
             let limit = MAX_PENDING_APPEND_BYTES;
-            let total = self.pending_append_bytes.clone();
-            if let Err(used) = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(requested).filter(|sum| *sum <= limit)
-            }) {
+            if requested > limit {
                 METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL.inc();
-                return WalAppendLimitSnafu {
-                    requested,
-                    used,
-                    limit,
-                }
-                .fail();
+                return WalAppendLimitSnafu { requested, limit }.fail();
             }
+            // The actor returns the budget as it answers appends, which never waits for the
+            // caller, so a caller over the budget slows down.
+            let permit = self
+                .append_budget
+                .clone()
+                .acquire_many_owned(requested as u32)
+                .await
+                .expect("the budget is never closed");
             METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES.add(requested as i64);
-            Some(AppendCharge { total, requested })
+            Some(AppendCharge {
+                _permit: permit,
+                requested,
+            })
         } else {
             None
         };
@@ -1542,13 +1546,12 @@ fn buffer_bytes(entry: &Entry) -> usize {
 /// Travels with the actor's response so cancelling the caller's ticket
 /// cannot free space while the entries are still pending.
 struct AppendCharge {
-    total: Arc<AtomicUsize>,
+    _permit: OwnedSemaphorePermit,
     requested: usize,
 }
 
 impl Drop for AppendCharge {
     fn drop(&mut self) {
-        self.total.fetch_sub(self.requested, Ordering::Relaxed);
         METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES.sub(self.requested as i64);
     }
 }
@@ -6205,7 +6208,7 @@ mod tests {
             stopped: Arc::new(AtomicBool::new(false)),
             io_permit: Arc::default(),
             command_tx,
-            pending_append_bytes: Arc::default(),
+            append_budget: Arc::new(Semaphore::new(MAX_PENDING_APPEND_BYTES)),
             append_tx,
             admitted_appends: watch::channel(0).1,
             creates_held: watch::channel(false).0,
@@ -8599,16 +8602,20 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let small = entry(&store, region_id, "x");
-        let Err(error) = store.submit_batch(vec![small]).await else {
-            panic!("the dropped ticket still has a pending upload");
-        };
-        assert_eq!(RetryHint::Retryable, error.retry_hint());
+        // The dropped ticket still has a pending upload, so the next append waits.
+        let mut small = store.submit_batch(vec![entry(&store, region_id, "x")]);
+        assert!(futures::poll!(&mut small).is_pending());
+        inspect_actor(&store, |_| ()).await;
+        assert!(futures::poll!(&mut small).is_pending());
+        assert_eq!(1, *store.admitted_appends.borrow());
         store.release_creates();
         timeout(WAIT, store.wait_durable(&provider(region_id), id(1, 1)))
             .await
             .unwrap()
             .unwrap();
+        let small = timeout(WAIT, small).await.unwrap().unwrap();
+        let small = timeout(WAIT, small).await.unwrap().unwrap();
+        assert_eq!(id(2, 1), small.last_entry_ids[&region_id]);
         inspect_actor(&store, |_| ()).await;
 
         // Spare capacity counts even when the data itself would fit.
@@ -8621,7 +8628,7 @@ mod tests {
             .append_batch(vec![sized_entry(capacity)])
             .await
             .unwrap();
-        assert_eq!(id(2, 1), result.last_entry_ids[&region_id]);
+        assert_eq!(id(3, 1), result.last_entry_ids[&region_id]);
         store.fail_creates();
         for _ in 0..2 {
             let error = store

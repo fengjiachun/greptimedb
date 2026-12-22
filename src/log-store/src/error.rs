@@ -537,11 +537,10 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Object store WAL needs {requested} bytes for the append, {used} of {limit} bytes reserved"
+        "Object store WAL needs {requested} bytes for the append, over the limit of {limit} bytes"
     ))]
     WalAppendLimit {
         requested: usize,
-        used: usize,
         limit: usize,
         #[snafu(implicit)]
         location: Location,
@@ -599,7 +598,8 @@ impl ErrorExt for Error {
             | MissingSourceWalHistory { .. }
             | MismatchedWalRegion { .. }
             | IncompleteWalEntry { .. }
-            | InvalidWalEntryRange { .. } => StatusCode::InvalidArguments,
+            | InvalidWalEntryRange { .. }
+            | WalAppendLimit { .. } => StatusCode::InvalidArguments,
             StartWalTask { .. }
             | StopWalTask { .. }
             | Join { .. }
@@ -626,10 +626,6 @@ impl ErrorExt for Error {
 
             InvalidWalObject { source, .. } => source.status_code(),
             ObjectStoreWal { source, .. } => source.status_code(),
-            WalAppendLimit {
-                requested, limit, ..
-            } if requested > limit => StatusCode::InvalidArguments,
-            WalAppendLimit { .. } => StatusCode::RateLimited,
             ObjectStoreWalFailing { .. } | WalDescriptorPressure { .. } => {
                 StatusCode::StorageUnavailable
             }
@@ -659,9 +655,6 @@ impl ErrorExt for Error {
         match self {
             WalObjectStore { error, .. } => retry_hint_from_opendal_error(error),
             ObjectStoreWal { source, .. } => source.retry_hint(),
-            WalAppendLimit {
-                requested, limit, ..
-            } if requested <= limit => RetryHint::Retryable,
             Io { error, .. } => retry_hint_from_io_error(error),
             FetchEntry { .. }
             | RaftEngine { .. }

@@ -235,6 +235,42 @@ async fn test_inflight_write_is_invisible_until_durable() {
 }
 
 #[tokio::test]
+async fn test_worker_splits_large_queued_writes_into_appends() {
+    let mut env = TestEnv::with_prefix("pipeline-splits").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let worker = engine.inner.workers.worker(region_id);
+
+    log_store.hold_creates();
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let mut writes = vec![put_range(&engine, region_id, &schema, 0, 1)];
+    assert_eq!(1, wait_paused(paused).await);
+    // Two large writes exceed the size of an append, while a large one and small ones fit.
+    for (i, key_bytes) in [5 << 20, 5 << 20, 5 << 20, 1, 1].into_iter().enumerate() {
+        let key = i.to_string().repeat(key_bytes);
+        let rows = build_rows_for_key(&key, i + 1, i + 2, i);
+        writes.push(put(&engine, region_id, rows_of(&schema, rows), false));
+        wait_until(|| worker.queued_requests() == i + 1).await;
+    }
+    let (paused, resume_round) = test_hooks::pause_after_round(&region);
+    resume.send(()).unwrap();
+    assert_eq!(4, wait_paused(paused).await);
+    assert_eq!(0, count_rows(&engine, region_id).await);
+    resume_round.send(()).unwrap();
+
+    log_store.release_creates();
+    for write in writes {
+        assert_eq!(1, wait_written(write).await);
+    }
+    assert_eq!(6, count_rows(&engine, region_id).await);
+    assert_eq!(6, region.version_control.committed_sequence());
+    reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
+    assert_eq!(6, count_rows(&engine, region_id).await);
+}
+
+#[tokio::test]
 async fn test_worker_submits_while_a_write_is_in_flight() {
     let mut env = TestEnv::with_prefix("pipeline-admits").await;
     let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;

@@ -25,6 +25,7 @@ use futures::FutureExt;
 use prometheus::IntGauge;
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::logstore::provider::Provider;
 use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::storage::RegionId;
 use tokio::sync::Semaphore;
@@ -48,6 +49,9 @@ use crate::request::{
 use crate::sst::FormatType;
 use crate::wal::{Wal, WalTicket};
 use crate::worker::{RegionWorkerLoop, WorkerId};
+
+/// The size of write requests, before compression, that go into one append to an object store WAL.
+const MAX_OBJECT_WAL_APPEND_BYTES: usize = 8 * 1024 * 1024;
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     /// Takes and handles all write requests. It answers the requests it does not stall or defer
@@ -75,11 +79,31 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .into_iter()
             .filter_map(|region_id| self.regions.get_region(region_id))
             .collect();
+        while let Some(len) = self.split_for_object_wal(write_requests) {
+            let rest = write_requests.split_off(len);
+            self.submit_write_requests(write_requests, &mut Vec::new(), true)
+                .await;
+            *write_requests = rest;
+        }
         self.submit_write_requests(write_requests, bulk_requests, true)
             .await;
         self.apply_ready_writes().await;
         #[cfg(test)]
         test_hooks::maybe_pause(&regions, self.inflight_writes.queue.len()).await;
+    }
+
+    /// Returns how many of the first requests to append to an object store WAL together, if there
+    /// are more. The WAL uploads several appends at a time, but each of them in one upload.
+    fn split_for_object_wal(&self, requests: &[SenderWriteRequest]) -> Option<usize> {
+        let region = self.regions.get_region(requests.first()?.request.region_id)?;
+        if !matches!(region.provider, Provider::ObjectStore(_)) {
+            return None;
+        }
+        let sizes = requests
+            .iter()
+            .map(|sender_req| sender_req.request.estimated_size());
+        let len = append_len(sizes);
+        (len < requests.len()).then_some(len)
     }
 
     /// Waits for every write in flight and applies them in submission order. The worker calls
@@ -1076,6 +1100,19 @@ impl InFlightWrites {
             Some(write) => write.wait_result().await,
         }
     }
+}
+
+/// Returns how many of the first requests of the given sizes fit in [MAX_OBJECT_WAL_APPEND_BYTES],
+/// but at least one.
+fn append_len(sizes: impl Iterator<Item = usize>) -> usize {
+    let mut bytes = 0;
+    sizes
+        .take_while(|size| {
+            bytes += size;
+            bytes <= MAX_OBJECT_WAL_APPEND_BYTES
+        })
+        .count()
+        .max(1)
 }
 
 /// Observes the time from the WAL submission of a batch with WAL entries until the worker applies
