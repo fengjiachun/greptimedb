@@ -8593,6 +8593,10 @@ mod tests {
             .unwrap();
         store.hold_creates();
         let ticket = store.submit_batch(vec![large]).await.unwrap();
+        timeout(WAIT, store.wait_for_parked_creates(1))
+            .await
+            .unwrap()
+            .unwrap();
         let mut waiting = store.submit_batch(vec![entry(&store, region_id, "x")]);
         assert!(futures::poll!(&mut waiting).is_pending());
 
