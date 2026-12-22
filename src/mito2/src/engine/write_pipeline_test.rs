@@ -1236,12 +1236,9 @@ async fn test_split_batch_counts_while_its_first_submission_waits() {
     let worker = engine.inner.workers.worker(region_id);
 
     let (paused, resume) = test_hooks::pause_after_round(&region);
-    assert_eq!(
-        1,
-        wait_written(put_range(&engine, region_id, &schema, 0, 1)).await
-    );
-    wait_paused(paused).await;
-    let mut writes = Vec::new();
+    let first = rows_of(&schema, build_rows(0, 1));
+    let mut writes = vec![put(&engine, region_id, first, true)];
+    assert_eq!(0, wait_paused(paused).await);
     let mut size = 0;
     for i in 1..4 {
         let rows = build_rows_for_key(&i.to_string().repeat(5 << 20), i, i + 1, i);
