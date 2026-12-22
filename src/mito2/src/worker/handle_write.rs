@@ -213,10 +213,32 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         while let Some(len) = self.split_for_object_wal(write_requests) {
             let rest = write_requests.split_off(len);
+            // The rest counts too, as the submission may wait.
+            let _charge = self.charge_requests(&rest, bulk_requests);
             self.submit_batch(write_requests, &mut Vec::new()).await;
             *write_requests = rest;
         }
         self.submit_batch(write_requests, bulk_requests).await;
+    }
+
+    /// Counts requests that wait for the submission of earlier ones toward the memory limits.
+    fn charge_requests(
+        &self,
+        write_requests: &[SenderWriteRequest],
+        bulk_requests: &[SenderBulkRequest],
+    ) -> Charge {
+        let writes = write_requests.iter().map(|sender_req| {
+            let request = &sender_req.request;
+            (request.region_id, request.estimated_size())
+        });
+        let bulk = bulk_requests
+            .iter()
+            .map(|bulk_req| (bulk_req.region_id, bulk_req.request.estimated_size()));
+        let regions = writes
+            .chain(bulk)
+            .filter_map(|(region_id, size)| Some((self.regions.get_region(region_id)?, size)))
+            .collect();
+        Charge::new(regions, self.inflight_writes.engine_bytes.clone())
     }
 
     /// Submits the WAL entries of requests that neither stall nor exceed a memory limit.
