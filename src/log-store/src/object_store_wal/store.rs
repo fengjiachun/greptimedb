@@ -1671,12 +1671,26 @@ enum CreateState {
     Created,
 }
 
-/// A sealed and encoded batch that holds its object sequence and waits to be
+/// What [`encode_batch`] needs to build the object of a sealed batch.
+struct Unencoded {
+    header: Header,
+    entries: Vec<Entry>,
+    releases: BTreeMap<RegionId, EntryId>,
+}
+
+/// A sealed batch that holds its object sequence and waits to be encoded,
 /// created, indexed and acknowledged.
 struct SealedBatch {
     object_seq: u64,
     reclaim_boundary: u64,
+    /// Taken by the first create, which encodes the object.
+    unencoded: Option<Unencoded>,
+    /// The object, empty until it is encoded.
     bytes: Bytes,
+    /// Size of the object, estimated until it is encoded.
+    size: usize,
+    /// One entry per segment. Offsets, lengths and checksums are zero until
+    /// the object is encoded.
     footer: Vec<FooterEntry>,
     releases: Vec<Release>,
     first_admitted_at: Instant,
@@ -1711,7 +1725,9 @@ impl SealedBatch {
     }
 }
 
-type CreateOutcome = (u64, Result<PutResult>);
+/// The object sequence, the object if this create encoded it, and the answer
+/// of the object store.
+type CreateOutcome = (u64, Option<EncodedObject>, Result<PutResult>);
 
 /// Whether the store gave up its start object, see
 /// [`Actor::handle_withdraw`].
@@ -1973,8 +1989,8 @@ impl Actor {
                         }
                     }
                 }
-                Some((object_seq, result)) = self.creates.next(), if !self.creates.is_empty() => {
-                    self.on_create_completed(object_seq, result);
+                Some((object_seq, encoded, result)) = self.creates.next(), if !self.creates.is_empty() => {
+                    self.on_create_completed(object_seq, encoded, result);
                 }
                 Some((object_seq, result)) = self.deletes.next(), if !self.deletes.is_empty() => {
                     self.on_delete_completed(object_seq, result);
@@ -2217,11 +2233,7 @@ impl Actor {
 
     fn unpersisted_bytes(&self) -> usize {
         self.open_batch.estimated_bytes()
-            + self
-                .sealed
-                .iter()
-                .map(|batch| batch.bytes.len())
-                .sum::<usize>()
+            + self.sealed.iter().map(|batch| batch.size).sum::<usize>()
     }
 
     /// Seals the open batch when no create is in flight, so that a stalled
@@ -2313,8 +2325,9 @@ impl Actor {
             return false;
         };
 
+        // An object with only release records holds the budget too.
+        let size = self.open_batch.estimated_bytes().max(1);
         let (entries, first_admitted_at) = self.open_batch.seal();
-        let entry_count = entries.len();
         let header = Header {
             object_seq,
             epoch: self.epoch,
@@ -2333,14 +2346,8 @@ impl Actor {
             let entry_id = records.entry(release.region_id).or_insert(release.entry_id);
             *entry_id = (*entry_id).max(release.entry_id);
         }
-        let encoded = match encode_batch(header, entries, &records) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                self.poison(error);
-                return false;
-            }
-        };
-        let charge = 1 + encoded.footer.len();
+        let footer = unencoded_footer(object_seq, &entries, !records.is_empty());
+        let charge = 1 + footer.len();
         if self.ack_mode == AckMode::Durable
             && self.retained_descriptors + self.unindexed.len() + charge > MAX_DURABLE_DESCRIPTORS
         {
@@ -2356,8 +2363,6 @@ impl Actor {
             return false;
         }
         self.retained_descriptors += charge;
-        METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.observe(encoded.bytes.len() as f64);
-        METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
         self.next_object_seq = object_seq
             .checked_add(1)
             .filter(|next_object_seq| *next_object_seq < OBJECT_SEQ_LIMIT);
@@ -2375,8 +2380,14 @@ impl Actor {
         self.sealed.push_back(SealedBatch {
             object_seq,
             reclaim_boundary: self.reclaim_boundary,
-            bytes: encoded.bytes,
-            footer: encoded.footer,
+            unencoded: Some(Unencoded {
+                header,
+                entries,
+                releases: records.clone(),
+            }),
+            bytes: Bytes::new(),
+            size,
+            footer,
             releases: records
                 .into_iter()
                 .map(|(region_id, entry_id)| Release {
@@ -2478,7 +2489,8 @@ impl Actor {
         batch.attempts += 1;
         let object_seq = batch.object_seq;
         let sealed_at = batch.sealed_at;
-        let bytes = batch.bytes.clone();
+        let mut bytes = batch.bytes.clone();
+        let unencoded = batch.unencoded.take();
         let io = self.io.clone();
         self.creating.insert(object_seq);
         let epoch = self.epoch;
@@ -2496,6 +2508,29 @@ impl Actor {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+            // Compressing and hashing a batch takes milliseconds, during which
+            // the actor keeps admitting appends and indexing objects.
+            let encoded = match unencoded {
+                None => None,
+                Some(batch) => {
+                    let entry_count = batch.entries.len();
+                    let encode = move || encode_batch(batch.header, batch.entries, &batch.releases);
+                    match tokio::task::spawn_blocking(encode).await {
+                        Ok(Ok(encoded)) => {
+                            METRIC_OBJECT_STORE_WAL_OBJECT_BYTES
+                                .observe(encoded.bytes.len() as f64);
+                            METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
+                            bytes = encoded.bytes.clone();
+                            Some(encoded)
+                        }
+                        Ok(Err(error)) => return (object_seq, None, Err(error)),
+                        // The runtime shuts down.
+                        Err(_) => {
+                            return (object_seq, None, Err(ObjectStoreWalStoppedSnafu.build()));
+                        }
+                    }
+                }
+            };
             // The store was dropped while the create was parked: it never
             // runs.
             #[cfg(any(test, feature = "testing"))]
@@ -2504,16 +2539,20 @@ impl Actor {
             }
             #[cfg(any(test, feature = "testing"))]
             if creates_held.wait_for(|held| !*held).await.is_err() {
-                return (object_seq, Err(ObjectStoreWalStoppedSnafu.build()));
+                return (object_seq, encoded, Err(ObjectStoreWalStoppedSnafu.build()));
             }
             #[cfg(any(test, feature = "testing"))]
             if creates_fail.load(Ordering::Acquire) {
                 let result = injected_create_failure(io.as_ref(), object_seq);
                 record_create(&result, Some(sealed_at));
-                return (object_seq, result);
+                return (object_seq, encoded, result);
             }
             if !io_allowed(&io_permit) {
-                return (object_seq, Err(ObjectStoreWalLeaseExpiredSnafu.build()));
+                return (
+                    object_seq,
+                    encoded,
+                    Err(ObjectStoreWalLeaseExpiredSnafu.build()),
+                );
             }
             let created = io.put_if_absent(object_seq, bytes).await;
             #[cfg(any(test, feature = "testing"))]
@@ -2534,11 +2573,16 @@ impl Actor {
                 }
                 result => result,
             };
-            (object_seq, result)
+            (object_seq, encoded, result)
         }));
     }
 
-    fn on_create_completed(&mut self, object_seq: u64, result: Result<PutResult>) {
+    fn on_create_completed(
+        &mut self,
+        object_seq: u64,
+        encoded: Option<EncodedObject>,
+        result: Result<PutResult>,
+    ) {
         self.creating.remove(&object_seq);
         if !self.io_allowed() {
             self.expire_io_permission();
@@ -2555,6 +2599,12 @@ impl Actor {
             self.start_deletes();
             return;
         };
+        if let Some(encoded) = encoded {
+            let batch = &mut self.sealed[index];
+            batch.size = encoded.bytes.len();
+            batch.bytes = encoded.bytes;
+            batch.footer = encoded.footer;
+        }
         match result {
             Err(Error::ObjectStoreWalLeaseExpired { .. }) => {
                 // No request was issued, so this is not a storage retry.
@@ -3752,6 +3802,32 @@ fn record_skipped_segment(
         .or_default()
         .entry(object_seq)
         .or_insert(hole);
+}
+
+/// The footer of the object [`encode_batch`] will build for `entries`, without
+/// the position and checksum of its segments.
+fn unencoded_footer(object_seq: u64, entries: &[Entry], has_releases: bool) -> Vec<FooterEntry> {
+    let release_record = has_releases.then(|| (RELEASE_REGION_ID, entry_id(object_seq, 1)));
+    let mut segments = BTreeMap::<RegionId, FooterEntry>::new();
+    for (region_id, entry_id) in entries
+        .iter()
+        .map(|entry| (entry.region_id(), entry.entry_id()))
+        .chain(release_record)
+    {
+        let segment = segments.entry(region_id).or_insert(FooterEntry {
+            region_id,
+            min_entry_id: entry_id,
+            max_entry_id: entry_id,
+            entry_count: 0,
+            segment_offset: 0,
+            segment_len: 0,
+            segment_crc32: 0,
+        });
+        segment.min_entry_id = segment.min_entry_id.min(entry_id);
+        segment.max_entry_id = segment.max_entry_id.max(entry_id);
+        segment.entry_count += 1;
+    }
+    segments.into_values().collect()
 }
 
 /// Encodes the entries of a batch, and its release records as the single
@@ -8538,6 +8614,41 @@ mod tests {
         store.stop().await.unwrap();
     }
 
+    /// The actor answers from the footer it built at seal while the object is
+    /// encoded, so both must name the same segments and entry ids.
+    #[test]
+    fn test_unencoded_footer_matches_the_encoded_object() {
+        let header = Header {
+            object_seq: 9,
+            epoch: 3,
+            prev: None,
+            reclaim_boundary: 0,
+        };
+        let entries = [(2, 1), (1, 2), (2, 3), (3, 4), (1, 5)]
+            .into_iter()
+            .map(|(table, position)| {
+                Entry::Naive(NaiveEntry {
+                    provider: provider(region(table)),
+                    region_id: region(table),
+                    entry_id: id(9, position),
+                    data: vec![table as u8; 32],
+                })
+            })
+            .collect::<Vec<_>>();
+        let segments = |footer: &[FooterEntry]| {
+            footer
+                .iter()
+                .map(|e| (e.region_id, e.min_entry_id, e.max_entry_id, e.entry_count))
+                .collect::<Vec<_>>()
+        };
+        for releases in [BTreeMap::new(), BTreeMap::from([(region(4), id(8, 1))])] {
+            let early = unencoded_footer(9, &entries, !releases.is_empty());
+            let encoded = encode_batch(header.clone(), entries.clone(), &releases).unwrap();
+            assert_eq!(segments(&encoded.footer), segments(&early));
+            assert_eq!(3 + usize::from(!releases.is_empty()), early.len());
+        }
+    }
+
     #[tokio::test]
     async fn test_store_submitted_batches_complete_in_order_across_objects() {
         let _serialized = SERIALIZED.lock().await;
@@ -11799,7 +11910,6 @@ mod tests {
                     ..manual()
                 };
                 let (store, io, mut parked) = open_parking_creates(memory_store(), &config).await;
-                let before = METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count();
                 for _ in 0..2 * MAX_SEALED_BATCHES {
                     store
                         .release_entries(&provider(region(1)), region(1), 0)
@@ -11822,11 +11932,11 @@ mod tests {
                 let expected = if byte_limit == 1 {
                     1
                 } else {
-                    MAX_SEALED_BATCHES as u64
+                    MAX_SEALED_BATCHES
                 };
                 assert_eq!(
                     expected,
-                    METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count() - before
+                    inspect_actor(&store, |actor| actor.sealed.len()).await
                 );
                 assert_eq!(vec![0], object_seqs(io.as_ref()).await);
                 let mut stop = begin_spawned_stop(&store).await;
@@ -16071,9 +16181,10 @@ mod tests {
                 Counters {
                     created_objects: 4,
                     seal_to_durable: 4,
-                    sealed_objects: 5,
-                    object_bytes: 5 * one_entry_object(),
-                    object_entries: 5,
+                    // The dropped batch was sealed but never encoded.
+                    sealed_objects: 4,
+                    object_bytes: 4 * one_entry_object(),
+                    object_entries: 4,
                     acknowledged_appends: 4,
                     reads: 1,
                     ..Counters::default()
