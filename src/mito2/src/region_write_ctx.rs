@@ -34,6 +34,13 @@ use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
 use crate::request::OptionOutputTx;
 use crate::wal::{EntryId, WalWriter};
 
+/// Rows that small mutations fill one part with when they convert together. A bulk memtable takes
+/// a part of at least 1024 rows as it is, while it buffers and sorts smaller parts again.
+const MERGED_PART_ROWS: usize = 4096;
+
+/// The outcome of converting consecutive mutations into one part, with their number.
+pub(crate) type PreparedPart = (usize, Result<BulkPart>);
+
 /// Reports successful writes after publication. An abandoned write fails its waiter.
 struct WriteNotify {
     /// Error to send to the waiter.
@@ -115,7 +122,7 @@ pub(crate) struct RegionWriteCtx {
     /// out of the context to construct the wal entry when we write to the wal.
     wal_entry: WalEntry,
     /// Some while a job owns the mutations, then its results in notifier order.
-    prepared: Option<Vec<Result<BulkPart>>>,
+    prepared: Option<Vec<PreparedPart>>,
     /// Mutations that skip WAL, paired with their write notifiers.
     memtable_mutations: Vec<(Mutation, WriteNotify)>,
     /// Wal options of the region being written to.
@@ -245,9 +252,14 @@ impl RegionWriteCtx {
 
     /// Transfers only the row data and immutable conversion inputs. The worker
     /// retains the notifiers, sequence and choice of installation partition.
+    ///
+    /// Returns the mutations in notifier order and the conversion of consecutive ones.
     pub(crate) fn take_part_builder(
         &mut self,
-    ) -> Option<impl FnOnce() -> Vec<Result<BulkPart>> + use<>> {
+    ) -> Option<(
+        Vec<Mutation>,
+        impl Fn(Vec<Mutation>) -> Vec<PreparedPart> + Clone + Send + Sync + 'static + use<>,
+    )> {
         if !matches!(self.provider, Provider::ObjectStore(_))
             || self.failed
             || self.prepared.is_some()
@@ -263,30 +275,49 @@ impl RegionWriteCtx {
         {
             return None;
         }
-        let convert = self.version.memtables.mutable.bulk_converter()?;
+        let convert = Arc::new(self.version.memtables.mutable.bulk_converter()?);
         let metadata = self.version.metadata.clone();
         let mutations = mem::take(&mut self.wal_entry.mutations);
         self.prepared = Some(Vec::new());
         #[cfg(test)]
         let barrier = (self.region_id, self.version_control.clone());
-        Some(move || {
+        let build = move |mutations: Vec<Mutation>| {
             #[cfg(test)]
             futures::executor::block_on(test_hooks::pause_before_bulk_install(
                 barrier.0, &barrier.1,
             ));
-            mutations
+            let mut writes = mutations
                 .into_iter()
                 .map(|mutation| {
-                    let kvs = KeyValues::new(&metadata, mutation)
-                        .expect("checked that the mutation has rows");
-                    convert(&kvs)
+                    KeyValues::new(&metadata, mutation).expect("checked that the mutation has rows")
                 })
-                .collect()
-        })
+                .peekable();
+            let mut parts = Vec::new();
+            while let Some(first) = writes.next() {
+                let mut num_rows = first.num_rows();
+                let mut group = vec![first];
+                while let Some(next) =
+                    writes.next_if(|next| num_rows + next.num_rows() <= MERGED_PART_ROWS)
+                {
+                    num_rows += next.num_rows();
+                    group.push(next);
+                }
+                match convert(&group) {
+                    // Only the mutations at fault fail.
+                    Err(_) if group.len() > 1 => {
+                        parts.extend(group.chunks(1).map(|kvs| (1, convert(kvs))))
+                    }
+                    part => parts.push((group.len(), part)),
+                }
+            }
+            parts
+        };
+        Some((mutations, build))
     }
 
-    pub(crate) fn finish_parts(&mut self, parts: Vec<Result<BulkPart>>) {
-        assert_eq!(self.wal_notifiers.len(), parts.len());
+    pub(crate) fn finish_parts(&mut self, parts: Vec<PreparedPart>) {
+        let num_mutations: usize = parts.iter().map(|(num_mutations, _)| num_mutations).sum();
+        assert_eq!(self.wal_notifiers.len(), num_mutations);
         self.prepared = Some(parts);
     }
 
@@ -394,10 +425,12 @@ impl RegionWriteCtx {
             .as_ref()
             .map(|_| mutable_memtable.decoded_bytes());
         if let Some(parts) = self.prepared.take() {
-            assert_eq!(parts.len(), self.wal_notifiers.len());
-            for (part, notify) in parts.into_iter().zip(&mut self.wal_notifiers) {
-                if let Err(err) = part.and_then(|part| mutable_memtable.write_prepared(part)) {
-                    notify.err = Some(Arc::new(err));
+            let mut notifiers = self.wal_notifiers.iter_mut();
+            for (num_mutations, part) in parts {
+                let written = part.and_then(|part| mutable_memtable.write_prepared(part));
+                let err = written.err().map(Arc::new);
+                for notify in notifiers.by_ref().take(num_mutations) {
+                    notify.err = err.clone();
                 }
             }
         } else if self.needs_sequence_order() {
