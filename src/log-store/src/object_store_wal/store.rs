@@ -2321,7 +2321,6 @@ impl Actor {
 
         let size = self.open_batch.estimated_bytes();
         let (entries, first_admitted_at) = self.open_batch.seal();
-        let entry_count = entries.len();
         let header = Header {
             object_seq,
             epoch: self.epoch,
@@ -2357,7 +2356,6 @@ impl Actor {
             return false;
         }
         self.retained_descriptors += charge;
-        METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
         self.next_object_seq = object_seq
             .checked_add(1)
             .filter(|next_object_seq| *next_object_seq < OBJECT_SEQ_LIMIT);
@@ -2591,7 +2589,14 @@ impl Actor {
             return;
         };
         if let Some(encoded) = encoded {
+            let entry_count = encoded
+                .footer
+                .iter()
+                .filter(|segment| segment.region_id != RELEASE_REGION_ID)
+                .map(|segment| segment.entry_count)
+                .sum::<u32>();
             METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.observe(encoded.bytes.len() as f64);
+            METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
             let batch = &mut self.sealed[index];
             batch.size = encoded.bytes.len();
             batch.bytes = encoded.bytes;
@@ -3796,9 +3801,6 @@ fn record_skipped_segment(
         .or_insert(hole);
 }
 
-/// Encodes the entries of a batch, and its release records as the single
-/// entry of [`RELEASE_REGION_ID`], whose id is at position 1 of the object;
-/// segments are ordered by region id, so it is the last segment.
 /// The footer of the object [`encode_batch`] will build for `entries`, without
 /// the position and checksum of its segments.
 fn unencoded_footer(object_seq: u64, entries: &[Entry], has_releases: bool) -> Vec<FooterEntry> {
@@ -3825,6 +3827,9 @@ fn unencoded_footer(object_seq: u64, entries: &[Entry], has_releases: bool) -> V
     segments.into_values().collect()
 }
 
+/// Encodes the entries of a batch, and its release records as the single
+/// entry of [`RELEASE_REGION_ID`], whose id is at position 1 of the object;
+/// segments are ordered by region id, so it is the last segment.
 fn encode_batch(
     header: Header,
     entries: Vec<Entry>,
@@ -11863,7 +11868,6 @@ mod tests {
                     ..manual()
                 };
                 let (store, io, mut parked) = open_parking_creates(memory_store(), &config).await;
-                let before = METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count();
                 for _ in 0..2 * MAX_SEALED_BATCHES {
                     store
                         .release_entries(&provider(region(1)), region(1), 0)
@@ -11886,11 +11890,11 @@ mod tests {
                 let expected = if byte_limit == 1 {
                     1
                 } else {
-                    MAX_SEALED_BATCHES as u64
+                    MAX_SEALED_BATCHES
                 };
                 assert_eq!(
                     expected,
-                    METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count() - before
+                    inspect_actor(&store, |actor| actor.sealed.len()).await
                 );
                 assert_eq!(vec![0], object_seqs(io.as_ref()).await);
                 let mut stop = begin_spawned_stop(&store).await;
