@@ -608,8 +608,8 @@ impl TimePartitions {
             .div_euclid(part_duration_sec);
         let bucket_num = (end_bucket - start_bucket + 1) as usize;
 
-        // Rows may skip buckets, so a range of several buckets needs the timestamps.
-        let missing = if bucket_num == 1 {
+        // The first and the last bucket have rows, but those between them may have none.
+        let missing = if bucket_num <= 2 {
             (start_bucket..=end_bucket)
                 .filter_map(|start_sec| {
                     let Some(timestamp) = Timestamp::new_second(start_sec * part_duration_sec)
