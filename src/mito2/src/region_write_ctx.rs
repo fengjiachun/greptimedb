@@ -32,7 +32,14 @@ use crate::region::MitoRegionRef;
 use crate::region::options::MergeMode;
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
 use crate::request::OptionOutputTx;
+use crate::wal::encoder::WalEntryEncoder;
 use crate::wal::{EntryId, WalWriter};
+
+/// The outcome of converting a number of consecutive mutations into one part.
+pub(crate) type PreparedPart = (usize, Result<BulkPart>);
+
+/// A bulk memtable buffers and sorts parts below 1024 rows again.
+const MERGED_PART_ROWS: usize = 4096;
 
 /// Reports successful writes after publication. An abandoned write fails its waiter.
 struct WriteNotify {
@@ -115,7 +122,7 @@ pub(crate) struct RegionWriteCtx {
     /// out of the context to construct the wal entry when we write to the wal.
     wal_entry: WalEntry,
     /// Some while a job owns the mutations, then its results in notifier order.
-    prepared: Option<Vec<Result<BulkPart>>>,
+    prepared: Option<Vec<PreparedPart>>,
     /// Mutations that skip WAL, paired with their write notifiers.
     memtable_mutations: Vec<(Mutation, WriteNotify)>,
     /// Wal options of the region being written to.
@@ -243,6 +250,49 @@ impl RegionWriteCtx {
         Ok(())
     }
 
+    /// Returns whether the entry is worth encoding on several threads.
+    pub(crate) fn encodes_in_parallel(&self) -> bool {
+        matches!(self.provider, Provider::ObjectStore(_)) && self.wal_entry.mutations.len() > 1
+    }
+
+    /// Does what [Self::add_wal_entry] does without encoding on the caller's thread.
+    pub(crate) async fn add_wal_entry_in_parallel<S: LogStore>(
+        &mut self,
+        wal_writer: &mut WalWriter<S>,
+    ) -> Result<()> {
+        self.reserve_sequences();
+        let mutations = mem::take(&mut self.wal_entry.mutations);
+        let num_mutations = mutations.len();
+        let chunk_size = num_mutations.div_ceil(common_stat::get_total_cpu_cores().max(1));
+        let mut mutations = mutations.into_iter().peekable();
+        let mut tasks = Vec::new();
+        while mutations.peek().is_some() {
+            let chunk = WalEntry {
+                mutations: mutations.by_ref().take(chunk_size).collect(),
+                bulk_entries: Vec::new(),
+            };
+            tasks.push(common_runtime::spawn_blocking_global(move || {
+                let data = WalEntryEncoder::new().encode_to_vec(&chunk);
+                (chunk.mutations, data)
+            }));
+        }
+        // Repeated fields of concatenated messages append, so the pieces decode as one entry.
+        let mut data = WalEntryEncoder::new().encode_to_vec(&self.wal_entry);
+        self.wal_entry.mutations.reserve(num_mutations);
+        for task in tasks {
+            let (mutations, piece) = task.await.expect("WAL entry encoder failed");
+            self.wal_entry.mutations.extend(mutations);
+            if data.is_empty() {
+                data = piece;
+            } else {
+                data.extend_from_slice(&piece);
+            }
+        }
+        wal_writer.add_encoded_entry(self.region_id, self.next_entry_id, data, &self.provider)?;
+        self.next_entry_id += 1;
+        Ok(())
+    }
+
     /// Transfers only the row data and immutable conversion inputs. The worker
     /// retains the notifiers, sequence and choice of installation partition.
     ///
@@ -251,7 +301,7 @@ impl RegionWriteCtx {
         &mut self,
     ) -> Option<(
         Vec<Mutation>,
-        impl Fn(Mutation) -> Result<BulkPart> + Clone + Send + Sync + 'static + use<>,
+        impl Fn(Vec<Mutation>, bool) -> Vec<PreparedPart> + Clone + Send + Sync + 'static + use<>,
     )> {
         if !matches!(self.provider, Provider::ObjectStore(_))
             || self.failed
@@ -274,20 +324,46 @@ impl RegionWriteCtx {
         self.prepared = Some(Vec::new());
         #[cfg(test)]
         let barrier = (self.region_id, self.version_control.clone());
-        let build = move |mutation| {
+        let build = move |mutations: Vec<Mutation>, merge: bool| {
             #[cfg(test)]
             futures::executor::block_on(test_hooks::pause_before_bulk_install(
                 barrier.0, &barrier.1,
             ));
-            let kvs =
-                KeyValues::new(&metadata, mutation).expect("checked that the mutation has rows");
-            convert(&kvs)
+            let mut mutations = mutations
+                .into_iter()
+                .map(|mutation| {
+                    KeyValues::new(&metadata, mutation).expect("checked that the mutation has rows")
+                })
+                .peekable();
+            let mut parts = Vec::new();
+            while let Some(first) = mutations.next() {
+                let mut num_rows = first.num_rows();
+                let mut group = vec![first];
+                while merge
+                    && let Some(next) =
+                        mutations.next_if(|next| num_rows + next.num_rows() <= MERGED_PART_ROWS)
+                {
+                    num_rows += next.num_rows();
+                    group.push(next);
+                }
+                match convert(&group) {
+                    // Only the request at fault fails.
+                    Err(_) if group.len() > 1 => {
+                        parts.extend(group.chunks(1).map(|kvs| (1, convert(kvs))))
+                    }
+                    part => parts.push((group.len(), part)),
+                }
+            }
+            parts
         };
         Some((mutations, build))
     }
 
-    pub(crate) fn finish_parts(&mut self, parts: Vec<Result<BulkPart>>) {
-        assert_eq!(self.wal_notifiers.len(), parts.len());
+    pub(crate) fn finish_parts(&mut self, parts: Vec<PreparedPart>) {
+        assert_eq!(
+            self.wal_notifiers.len(),
+            parts.iter().map(|(num, _)| num).sum::<usize>()
+        );
         self.prepared = Some(parts);
     }
 
@@ -395,10 +471,12 @@ impl RegionWriteCtx {
             .as_ref()
             .map(|_| mutable_memtable.decoded_bytes());
         if let Some(parts) = self.prepared.take() {
-            assert_eq!(parts.len(), self.wal_notifiers.len());
-            for (part, notify) in parts.into_iter().zip(&mut self.wal_notifiers) {
-                if let Err(err) = part.and_then(|part| mutable_memtable.write_prepared(part)) {
-                    notify.err = Some(Arc::new(err));
+            let mut notifiers = self.wal_notifiers.iter_mut();
+            for (num_mutations, part) in parts {
+                let written = part.and_then(|part| mutable_memtable.write_prepared(part));
+                let err = written.err().map(Arc::new);
+                for notify in notifiers.by_ref().take(num_mutations) {
+                    notify.err = err.clone();
                 }
             }
         } else if self.needs_sequence_order() {

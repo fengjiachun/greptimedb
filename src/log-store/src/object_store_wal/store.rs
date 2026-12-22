@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 #[cfg(any(test, feature = "testing"))]
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ use store_api::logstore::{
     SendableEntryStream, SendableRegionEntryStream,
 };
 use store_api::storage::RegionId;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::error::{
@@ -172,7 +172,7 @@ pub struct ObjectStoreLogStore {
     /// standalone stores and installed by a metasrv-controlled datanode.
     io_permit: IoPermitSlot,
     command_tx: mpsc::Sender<Command>,
-    pending_append_bytes: Arc<AtomicUsize>,
+    pending_append_bytes: Arc<Semaphore>,
     append_tx: mpsc::Sender<QueuedAppend>,
     #[cfg(any(test, feature = "testing"))]
     admitted_appends: watch::Receiver<usize>,
@@ -536,7 +536,7 @@ impl ObjectStoreLogStore {
             stopped,
             io_permit,
             command_tx,
-            pending_append_bytes: Arc::default(),
+            pending_append_bytes: Arc::new(Semaphore::new(MAX_PENDING_APPEND_BYTES)),
             append_tx,
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_rx,
@@ -777,20 +777,33 @@ impl ObjectStoreLogStore {
             let requested = entries.capacity() * size_of::<Entry>()
                 + entries.iter().map(buffer_bytes).sum::<usize>();
             let limit = MAX_PENDING_APPEND_BYTES;
-            let total = self.pending_append_bytes.clone();
-            if let Err(used) = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(requested).filter(|sum| *sum <= limit)
-            }) {
+            let budget = &self.pending_append_bytes;
+            let rejected = || {
                 METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL.inc();
-                return WalAppendLimitSnafu {
+                WalAppendLimitSnafu {
                     requested,
-                    used,
+                    used: limit - budget.available_permits(),
                     limit,
                 }
-                .fail();
+                .build()
+            };
+            if requested > limit {
+                return Err(rejected());
             }
+            let permits = requested as u32;
+            // Measurement only.
+            let permit = if std::env::var("OSWAL_PEAK_MASK").is_ok_and(|mask| mask.contains('b')) {
+                // The actor frees the budget on its own, so the caller only slows down.
+                budget.clone().acquire_many_owned(permits).await.ok()
+            } else {
+                budget.clone().try_acquire_many_owned(permits).ok()
+            };
+            let permit = permit.ok_or_else(rejected)?;
             METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES.add(requested as i64);
-            Some(AppendCharge { total, requested })
+            Some(AppendCharge {
+                _permit: permit,
+                requested,
+            })
         } else {
             None
         };
@@ -1542,13 +1555,12 @@ fn buffer_bytes(entry: &Entry) -> usize {
 /// Travels with the actor's response so cancelling the caller's ticket
 /// cannot free space while the entries are still pending.
 struct AppendCharge {
-    total: Arc<AtomicUsize>,
+    _permit: OwnedSemaphorePermit,
     requested: usize,
 }
 
 impl Drop for AppendCharge {
     fn drop(&mut self) {
-        self.total.fetch_sub(self.requested, Ordering::Relaxed);
         METRIC_OBJECT_STORE_WAL_PENDING_APPEND_BYTES.sub(self.requested as i64);
     }
 }
@@ -6290,7 +6302,7 @@ mod tests {
             stopped: Arc::new(AtomicBool::new(false)),
             io_permit: Arc::default(),
             command_tx,
-            pending_append_bytes: Arc::default(),
+            pending_append_bytes: Arc::new(Semaphore::new(MAX_PENDING_APPEND_BYTES)),
             append_tx,
             admitted_appends: watch::channel(0).1,
             creates_held: watch::channel(false).0,

@@ -421,13 +421,24 @@ impl<S: LogStore> WalWriter<S> {
         wal_entry: &WalEntry,
         provider: &Provider,
     ) -> Result<()> {
+        let data = self.encoder.encode_to_vec(wal_entry);
+        self.add_encoded_entry(region_id, entry_id, data, provider)
+    }
+
+    /// Adds an entry the caller encoded.
+    pub(crate) fn add_encoded_entry(
+        &mut self,
+        region_id: RegionId,
+        entry_id: EntryId,
+        data: Vec<u8>,
+        provider: &Provider,
+    ) -> Result<()> {
         // Gets or inserts with a newly built provider.
         let provider = self
             .providers
             .entry(region_id)
             .or_insert_with(|| provider.clone());
 
-        let data = self.encoder.encode_to_vec(wal_entry);
         let entry = self
             .store
             .entry(data, entry_id, region_id, provider)

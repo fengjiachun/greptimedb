@@ -25,6 +25,7 @@ use futures::FutureExt;
 use prometheus::IntGauge;
 use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::logstore::provider::Provider;
 use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::storage::RegionId;
 use tokio::sync::Semaphore;
@@ -34,14 +35,13 @@ use crate::error::{
     RejectWriteInStagingSnafu, RejectWriteSnafu, Result, UnacknowledgedWriteSnafu,
     WorkerStoppedSnafu,
 };
-use crate::memtable::bulk::part::BulkPart;
 use crate::metrics;
 use crate::metrics::{
     WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED,
     WRITE_STALL_TOTAL,
 };
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
-use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
+use crate::region_write_ctx::{PreparedPart, RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
 };
@@ -75,11 +75,45 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .into_iter()
             .filter_map(|region_id| self.regions.get_region(region_id))
             .collect();
+        // Measurement only.
+        let limit = match () {
+            _ if lab('t') => 4 << 20,
+            _ if lab('s') => 8 << 20,
+            _ if lab('u') => 16 << 20,
+            _ => usize::MAX,
+        };
+        while let Some(len) = self.split_for_object_wal(write_requests, limit) {
+            let rest = write_requests.split_off(len);
+            self.submit_write_requests(write_requests, &mut Vec::new(), true)
+                .await;
+            write_requests.clear();
+            write_requests.extend(rest);
+        }
         self.submit_write_requests(write_requests, bulk_requests, true)
             .await;
         self.apply_ready_writes().await;
         #[cfg(test)]
         test_hooks::maybe_pause(&regions, self.inflight_writes.queue.len()).await;
+    }
+
+    /// Returns how many of the first requests fill one append to an object store WAL, if there
+    /// are more. The WAL uploads appends concurrently, so a large one gains nothing and waits for
+    /// one long upload.
+    fn split_for_object_wal(&self, requests: &[SenderWriteRequest], limit: usize) -> Option<usize> {
+        let region = self.regions.get_region(requests.first()?.request.region_id)?;
+        if !matches!(region.provider, Provider::ObjectStore(_)) {
+            return None;
+        }
+        let mut bytes = 0;
+        let len = requests
+            .iter()
+            .take_while(|sender_req| {
+                bytes += sender_req.request.estimated_size();
+                bytes <= limit
+            })
+            .count()
+            .max(1);
+        (len < requests.len()).then_some(len)
     }
 
     /// Waits for every write in flight and applies them in submission order. The worker calls
@@ -117,6 +151,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let write = self.inflight_writes.queue.pop_front().unwrap();
         self.apply_write(write, result).await;
         self.apply_ready_writes().await;
+        if lab('r') {
+            self.inflight_writes.prepare_waiting();
+        }
     }
 
     /// Applies the writes at the front of the queue whose append has completed.
@@ -910,7 +947,14 @@ struct InFlightWrite {
     batches: IntGauge,
 }
 
-type PreparedBatch = Vec<(RegionId, Vec<Result<BulkPart>>)>;
+type PreparedBatch = Vec<(RegionId, Vec<PreparedPart>)>;
+
+/// Measurement only.
+fn lab(flag: char) -> bool {
+    static MASK: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| std::env::var("OSWAL_PEAK_MASK").unwrap_or_default());
+    MASK.contains(flag)
+}
 
 impl InFlightWrite {
     /// Try to convert one batch per worker while its append is pending. If the slot is occupied
@@ -937,11 +981,8 @@ impl InFlightWrite {
         // slot occupied until the last row in the blocking task is released.
         let guard = Arc::new((permit, self.charge.clone()));
         let num_mutations: usize = jobs.iter().map(|(_, (mutations, _))| mutations.len()).sum();
-        // Measurement only.
-        static PARALLEL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("OSWAL_PEAK_MASK").is_ok_and(|mask| mask.contains('p'))
-        });
-        let chunk_size = if *PARALLEL {
+        let merge = lab('m');
+        let chunk_size = if lab('p') {
             num_mutations.div_ceil(common_stat::get_total_cpu_cores().max(1))
         } else {
             num_mutations
@@ -954,7 +995,7 @@ impl InFlightWrite {
                 let (build, guard) = (build.clone(), guard.clone());
                 let task = common_runtime::spawn_blocking_global(move || {
                     let _guard = guard;
-                    chunk.into_iter().map(build).collect::<Vec<_>>()
+                    build(chunk, merge)
                 });
                 tasks.push((id, task));
             }
@@ -1065,7 +1106,13 @@ impl InFlightWrites {
             engine_bytes,
             batches,
             retry_stalled: false,
-            preparation_slot: Arc::new(Semaphore::new(1)),
+            preparation_slot: Arc::new(Semaphore::new(if lab('2') {
+                2
+            } else if lab('4') {
+                4
+            } else {
+                1
+            })),
         }
     }
 
@@ -1097,9 +1144,25 @@ impl InFlightWrites {
             batches: self.batches.clone(),
         };
 
-        write.prepare(&self.preparation_slot);
+        if lab('r') {
+            self.queue.push_back(write);
+            self.prepare_waiting();
+        } else {
+            write.prepare(&self.preparation_slot);
+            self.queue.push_back(write);
+        }
+    }
 
-        self.queue.push_back(write);
+    /// Starts converting the oldest writes that no job has taken while a slot is free.
+    fn prepare_waiting(&mut self) {
+        for write in &mut self.queue {
+            if self.preparation_slot.available_permits() == 0 {
+                return;
+            }
+            if write.preparation.is_none() {
+                write.prepare(&self.preparation_slot);
+            }
+        }
     }
 
     /// Waits for the append of the front write, and stays pending while the queue is empty.
@@ -1144,7 +1207,12 @@ async fn submit_wal<S: LogStore>(
             region_ctx.reserve_sequences();
             continue;
         }
-        if let Err(e) = region_ctx.add_wal_entry(&mut wal_writer).map_err(Arc::new) {
+        let added = if lab('w') && region_ctx.encodes_in_parallel() {
+            region_ctx.add_wal_entry_in_parallel(&mut wal_writer).await
+        } else {
+            region_ctx.add_wal_entry(&mut wal_writer)
+        };
+        if let Err(e) = added.map_err(Arc::new) {
             region_ctx.set_error(e);
         } else {
             has_wal_entries = true;

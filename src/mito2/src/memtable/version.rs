@@ -262,7 +262,7 @@ impl MutableMemtables {
         self.partitions.write(kvs)
     }
 
-    pub(crate) fn bulk_converter(&self) -> Option<impl Fn(&KeyValues) -> Result<BulkPart> + use<>> {
+    pub(crate) fn bulk_converter(&self) -> Option<impl Fn(&[KeyValues]) -> Result<BulkPart> + use<>> {
         self.partitions.bulk_converter()
     }
 
