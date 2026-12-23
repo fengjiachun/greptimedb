@@ -20,6 +20,11 @@
 //! `D:english:8:1000:256:1200000`; runs are separated by commas. `wal` is `R` (Raft Engine with
 //! `sync_write`) or `D` (object store, durable). With `kill_ms` the server is killed that long
 //! after the load starts, restarted, and every acknowledged request is looked up.
+//!
+//! `s<seconds>` in place of `kill_ms` loads for that long. Two fields may follow it: `w<setting>`
+//! is how a `D` server seals batches early, `none`, a `durable_batch_wait` such as `6250us` (the
+//! default) or `o` and a `durable_max_objects_per_second` such as `o160`; `q<N>` sends N requests
+//! a second over the connections of all clients, whether or not earlier ones are answered.
 
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
@@ -41,6 +46,7 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
+use tokio::task::JoinSet;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::transport::Endpoint;
 
@@ -49,6 +55,8 @@ const GRPC: &str = "127.0.0.1:5001";
 const T0: i64 = 1_783_641_600_000;
 const WINDOW: i64 = 3_600_000;
 const SERIES: usize = 20_000;
+/// An open loop sheds the requests that are due while this many are in flight.
+const MAX_IN_FLIGHT: usize = 8192;
 
 /// Runs before anything else in `main`, while the process has one thread.
 pub fn hook() {
@@ -175,10 +183,14 @@ struct Run {
     kill: Option<Duration>,
     /// Loads for this long and goes round the frames again and again, with new timestamps.
     sustain: Option<Duration>,
+    early_seal: String,
+    /// Requests a second of an open loop.
+    rate: Option<u32>,
 }
 
 struct Reply {
     frame: usize,
+    /// When the request was sent, or due in an open loop.
     start: Duration,
     end: Duration,
 }
@@ -188,7 +200,7 @@ impl Run {
         let f: Vec<_> = text.split(':').collect();
         let n = |i: usize| f[i].parse::<usize>().unwrap();
         assert!(["R", "D"].contains(&f[0]) && ["original", "english", "metric"].contains(&f[1]));
-        Run {
+        let mut run = Run {
             text: text.to_string(),
             durable: f[0] == "D",
             data: f[1].to_string(),
@@ -202,7 +214,19 @@ impl Run {
                 .get(6)
                 .and_then(|t| t.strip_prefix('s'))
                 .map(|t| Duration::from_secs(t.parse().unwrap())),
+            early_seal: "6250us".to_string(),
+            rate: None,
+        };
+        for field in f.iter().skip(7) {
+            assert!(run.sustain.is_some(), "{text}: {field} needs s<seconds>");
+            match field.split_at(1) {
+                ("w", setting) if run.durable => run.early_seal = setting.to_string(),
+                ("q", rate) => run.rate = Some(rate.parse().unwrap()),
+                _ => panic!("{text}: unknown field {field}"),
+            }
         }
+        assert_ne!(run.rate, Some(0));
+        run
     }
 
     fn execute(&self, index: usize) -> serde_json::Value {
@@ -298,11 +322,14 @@ impl Run {
             let _ = std::fs::remove_dir_all(wal);
         }
         result["wal"] = if self.durable { "D" } else { "R" }.into();
+        if self.durable {
+            result["early_seal"] = self.early_seal.as_str().into();
+        }
         result
     }
 
-    /// Closed loop for `time`, then a flush of everything that is left in memory. A rejected
-    /// request is sent again after 100 ms.
+    /// Closed loop, or an open one with a rate, for `time`, then a flush of everything that is
+    /// left in memory. A rejected request is sent again after 100 ms.
     async fn sustained(
         &self,
         frames: &Arc<Vec<Bytes>>,
@@ -321,29 +348,62 @@ impl Run {
         } else {
             self.regions as i64
         };
+        let request = {
+            let (frames, spots) = (frames.clone(), spots.clone());
+            move |n: usize| {
+                let (cycle, frame) = (n / frames.len(), n % frames.len());
+                shifted(&frames[frame], &spots[frame], cycle as i64, regions)
+            }
+        };
         let (begun, cpu) = (Instant::now(), server.cpu());
-        let tasks: Vec<_> = channels
-            .into_iter()
-            .map(|channel| {
-                let (frames, spots, next) = (frames.clone(), spots.clone(), next.clone());
-                tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        let (mut replies, mut rejected, mut shed) = (vec![], vec![], 0);
+        let mut collect = |(r, f): (Vec<Reply>, Vec<u64>)| {
+            replies.extend(r);
+            rejected.extend(f);
+        };
+        if let Some(rate) = self.rate {
+            for k in 0u64.. {
+                let due = Duration::from_secs_f64(k as f64 / rate as f64);
+                if due >= time {
+                    break;
+                }
+                tokio::time::sleep_until((begun + due).into()).await;
+                while let Some(done) = tasks.try_join_next() {
+                    collect(done.unwrap());
+                }
+                if tasks.len() >= MAX_IN_FLIGHT {
+                    shed += 1;
+                    continue;
+                }
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                let mut grpc = tonic::client::Grpc::new(channels[n % channels.len()].clone());
+                let request = request.clone();
+                tasks.spawn(async move {
+                    let mut rejected = vec![];
+                    let end = deliver(&mut grpc, n, request(n), begun, time, &mut rejected).await;
+                    let reply = end.map(|end| Reply {
+                        frame: n,
+                        start: due,
+                        end,
+                    });
+                    (reply.into_iter().collect(), rejected)
+                });
+            }
+        } else {
+            for channel in channels {
+                let (request, next) = (request.clone(), next.clone());
+                tasks.spawn(async move {
                     let mut grpc = tonic::client::Grpc::new(channel);
                     let (mut replies, mut rejected) = (vec![], vec![]);
                     while begun.elapsed() < time {
                         let n = next.fetch_add(1, Ordering::Relaxed);
-                        let (cycle, frame) = (n / frames.len(), n % frames.len());
-                        let bytes = shifted(&frames[frame], &spots[frame], cycle as i64, regions);
+                        let bytes = request(n);
                         let start = begun.elapsed();
-                        // A request that is refused past the end is given up, it wrote nothing.
-                        while let Err(e) = send(&mut grpc, bytes.clone()).await {
-                            assert!(e.contains("write buffer is full"), "request {n}: {e}");
-                            rejected.push(begun.elapsed().as_secs());
-                            if begun.elapsed() >= time {
-                                return (replies, rejected);
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        let end = begun.elapsed();
+                        let end = deliver(&mut grpc, n, bytes, begun, time, &mut rejected).await;
+                        let Some(end) = end else {
+                            break;
+                        };
                         replies.push(Reply {
                             frame: n,
                             start,
@@ -351,14 +411,11 @@ impl Run {
                         });
                     }
                     (replies, rejected)
-                })
-            })
-            .collect();
-        let (mut replies, mut rejected) = (vec![], vec![]);
-        for task in tasks {
-            let (r, f) = task.await.unwrap();
-            replies.extend(r);
-            rejected.extend(f);
+                });
+            }
+        }
+        while let Some(done) = tasks.join_next().await {
+            collect(done.unwrap());
         }
         let seconds = begun.elapsed().as_secs_f64();
         let load_cpu = server.cpu() - cpu;
@@ -382,14 +439,23 @@ impl Run {
             n => latencies[((n - 1) as f64 * q) as usize].as_secs_f64() * 1e3,
         };
         let rows = replies.len() * self.batch;
-        json!({
+        let sent = next.load(Ordering::Relaxed);
+        let mut out = json!({
             "run": self.text, "rows": rows, "seconds": seconds, "drained_s": drained,
             "rows_s": rows as f64 / seconds, "drained_rows_s": rows as f64 / drained,
             "rejected": rejected.len(), "per_second": per_second,
-            "rejected_per_second": rejected_per_second, "cycles": next.load(Ordering::Relaxed) / frames.len(),
+            "rejected_per_second": rejected_per_second, "cycles": sent / frames.len(),
             "p50_ms": quantile(0.5), "p99_ms": quantile(0.99),
             "load_cpu_s": load_cpu, "drained_cpu_s": drained_cpu,
-        })
+        });
+        if let Some(rate) = self.rate {
+            out["offered_rps"] = rate.into();
+            out["sent"] = sent.into();
+            out["shed"] = shed.into();
+            out["p90_ms"] = quantile(0.9).into();
+            out["max_ms"] = quantile(1.0).into();
+        }
+        out
     }
 
     /// Every acknowledged request must be back with all its rows once.
@@ -499,7 +565,11 @@ impl Server {
         if run.durable {
             set("WAL__PROVIDER", "experimental_object_store".into());
             set("WAL__ACK_MODE", "durable".into());
-            set("WAL__DURABLE_BATCH_WAIT", "6250us".into());
+            match run.early_seal.strip_prefix('o') {
+                Some(objects) => set("WAL__DURABLE_MAX_OBJECTS_PER_SECOND", objects.into()),
+                None if run.early_seal == "none" => {}
+                None => set("WAL__DURABLE_BATCH_WAIT", run.early_seal.clone()),
+            }
         } else {
             set("WAL__PROVIDER", "raft_engine".into());
             set("WAL__SYNC_WRITE", "true".into());
@@ -760,6 +830,27 @@ async fn load(frames: Arc<Vec<Bytes>>, clients: usize, may_fail: bool) -> (Vec<R
     }
     let seconds = begun.elapsed().as_secs_f64();
     (replies, failed, seconds)
+}
+
+/// Sends request `n` of a sustained run and returns when it was answered. A request that is refused
+/// past the end is given up, it wrote nothing.
+async fn deliver(
+    grpc: &mut tonic::client::Grpc<tonic::transport::Channel>,
+    n: usize,
+    bytes: Bytes,
+    begun: Instant,
+    time: Duration,
+    rejected: &mut Vec<u64>,
+) -> Option<Duration> {
+    while let Err(e) = send(grpc, bytes.clone()).await {
+        assert!(e.contains("write buffer is full"), "request {n}: {e}");
+        rejected.push(begun.elapsed().as_secs());
+        if begun.elapsed() >= time {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Some(begun.elapsed())
 }
 
 async fn send(
