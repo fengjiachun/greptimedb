@@ -53,12 +53,35 @@ const SERIES: usize = 20_000;
 /// Runs before anything else in `main`, while the process has one thread.
 pub fn hook() {
     if let Ok(runs) = std::env::var("OSWAL_BENCH_RUNS") {
+        // The AWS harness wants a healthy server within five minutes. In the background mode this
+        // process is that server and stays idle, and a child does the runs.
+        let background = std::env::var("OSWAL_BENCH_BACKGROUND").is_ok();
+        let worker = std::env::var("OSWAL_BENCH_WORKER").is_ok();
+        if background && !worker {
+            if std::env::args().nth(1).as_deref() == Some("standalone") {
+                Command::new(std::env::current_exe().unwrap())
+                    .args(std::env::args_os().skip(1))
+                    .env("OSWAL_BENCH_WORKER", "1")
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                pin("OSWAL_BENCH_LOAD_CPUS");
+            }
+            return;
+        }
         pin("OSWAL_BENCH_LOAD_CPUS");
         // SAFETY: no other thread exists yet.
         unsafe { std::env::remove_var("OSWAL_BENCH_RUNS") };
+        if std::env::var("OSWAL_BENCH_NET").is_ok() {
+            println!("OSWAL_BENCH_NET {}", network());
+        }
         for (index, run) in runs.split(',').enumerate() {
             let result = Run::parse(run).execute(index);
             println!("OSWAL_BENCH_RESULT {result}");
+        }
+        if worker {
+            println!("OSWAL_BENCH_DONE");
+            std::process::exit(0);
         }
         let error = std::os::unix::process::CommandExt::exec(
             Command::new(std::env::current_exe().unwrap()).args(std::env::args_os().skip(1)),
@@ -66,6 +89,54 @@ pub fn hook() {
         panic!("cannot become the server: {error}");
     }
     pin("OSWAL_BENCH_CPUS");
+}
+
+/// Does this machine reach the internet with a public address of its own, or through a NAT gateway
+/// that charges for every byte? Prints no address. A gateway replaces the source port, which a STUN
+/// server reports back; the one-to-one translation of a public address keeps it.
+fn network() -> serde_json::Value {
+    let curl = |args: &[&str]| {
+        let out = Command::new("curl")
+            .args(["-fsS", "--max-time", "4"])
+            .args(args)
+            .output();
+        let out = String::from_utf8(out.unwrap().stdout).unwrap();
+        (!out.trim().is_empty()).then(|| out.trim().to_string())
+    };
+    let imds = "http://169.254.169.254/latest";
+    let ttl = "X-aws-ec2-metadata-token-ttl-seconds: 60";
+    let token = curl(&["-X", "PUT", "-H", ttl, &format!("{imds}/api/token")]);
+    let own = token.as_ref().and_then(|token| {
+        let token = format!("X-aws-ec2-metadata-token: {token}");
+        curl(&["-H", &token, &format!("{imds}/meta-data/public-ipv4")])
+    });
+    let seen = curl(&["https://checkip.amazonaws.com"]);
+    let ports: Vec<Option<bool>> = (0..3).map(|_| same_port()).collect();
+    json!({
+        "metadata": token.is_some(), "has_public_address": own.is_some(),
+        "leaves_with_it": own.is_some() && own == seen, "keeps_source_port": ports,
+    })
+}
+
+fn same_port() -> Option<bool> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    let mut request = [0u8; 20];
+    request[1] = 1;
+    request[4..8].copy_from_slice(&0x2112_a442u32.to_be_bytes());
+    rand::rng().fill(&mut request[8..]);
+    socket.send_to(&request, "stun.l.google.com:19302").ok()?;
+    let mut reply = [0u8; 512];
+    let n = socket.recv(&mut reply).ok()?;
+    let mut at = 20;
+    while at + 8 <= n {
+        let field = |i: usize| u16::from_be_bytes([reply[i], reply[i + 1]]);
+        if field(at) == 0x20 {
+            return Some(field(at + 6) ^ 0x2112 == socket.local_addr().ok()?.port());
+        }
+        at += 4 + (field(at + 2) as usize).next_multiple_of(4);
+    }
+    None
 }
 
 /// `0-3,24-27` pins the process, so thread counts follow the pinned CPUs.
@@ -102,6 +173,8 @@ struct Run {
     clients: usize,
     rows: usize,
     kill: Option<Duration>,
+    /// Loads for this long and goes round the frames again and again, with new timestamps.
+    sustain: Option<Duration>,
 }
 
 struct Reply {
@@ -123,7 +196,12 @@ impl Run {
             batch: n(3),
             clients: n(4),
             rows: n(5),
-            kill: f.get(6).map(|_| Duration::from_millis(n(6) as u64)),
+            kill: (f.len() > 6 && !f[6].starts_with('s'))
+                .then(|| Duration::from_millis(n(6) as u64)),
+            sustain: f
+                .get(6)
+                .and_then(|t| t.strip_prefix('s'))
+                .map(|t| Duration::from_secs(t.parse().unwrap())),
         }
     }
 
@@ -131,6 +209,10 @@ impl Run {
         let threads = std::thread::available_parallelism().unwrap().get();
         let begun = Instant::now();
         let frames = Arc::new(generate(self, threads));
+        let spots = Arc::new(match self.sustain {
+            Some(_) => spots(&frames, threads),
+            None => vec![],
+        });
         let generated = begun.elapsed();
         let bytes: usize = frames.iter().map(Bytes::len).sum();
         let home = std::env::temp_dir().join(format!("oswal-bench-{}-{index}", std::process::id()));
@@ -149,6 +231,23 @@ impl Run {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as u64;
+            if let Some(time) = self.sustain {
+                let mut out = self.sustained(&frames, &spots, time, &server).await;
+                samples.store(false, Ordering::Relaxed);
+                out["samples"] = json!(sampler.await.unwrap());
+                out["start_ms"] = wall.into();
+                out["server_cpu_s"] = (server.cpu() - cpu).into();
+                out["server_rss_mib"] = server.peak_rss_mib().into();
+                let host_end = host_cpu();
+                out["server_cpus_busy"] = share(&host, &host_end, &cpus("OSWAL_BENCH_CPUS")).into();
+                out["load_cpus_busy"] =
+                    share(&host, &host_end, &cpus("OSWAL_BENCH_LOAD_CPUS")).into();
+                out["generate_s"] = generated.as_secs_f64().into();
+                out["metrics"] = metrics().await.into();
+                let rows = count("SELECT count(*) FROM bench").await[0][0];
+                assert_eq!(rows as u64, out["rows"].as_u64().unwrap());
+                return out;
+            }
             let load = tokio::spawn(load(frames.clone(), self.clients, self.kill.is_some()));
             if let Some(kill) = self.kill {
                 tokio::time::sleep(kill).await;
@@ -200,6 +299,97 @@ impl Run {
         }
         result["wal"] = if self.durable { "D" } else { "R" }.into();
         result
+    }
+
+    /// Closed loop for `time`, then a flush of everything that is left in memory. A rejected
+    /// request is sent again after 100 ms.
+    async fn sustained(
+        &self,
+        frames: &Arc<Vec<Bytes>>,
+        spots: &Arc<Vec<Vec<(u32, i64)>>>,
+        time: Duration,
+        server: &Server,
+    ) -> serde_json::Value {
+        let next = Arc::new(AtomicUsize::new(0));
+        let mut channels = Vec::with_capacity(self.clients);
+        for _ in 0..self.clients {
+            let endpoint = Endpoint::from_static("http://127.0.0.1:5001");
+            channels.push(endpoint.connect().await.unwrap());
+        }
+        let regions = if self.data == "metric" {
+            0
+        } else {
+            self.regions as i64
+        };
+        let (begun, cpu) = (Instant::now(), server.cpu());
+        let tasks: Vec<_> = channels
+            .into_iter()
+            .map(|channel| {
+                let (frames, spots, next) = (frames.clone(), spots.clone(), next.clone());
+                tokio::spawn(async move {
+                    let mut grpc = tonic::client::Grpc::new(channel);
+                    let (mut replies, mut rejected) = (vec![], vec![]);
+                    while begun.elapsed() < time {
+                        let n = next.fetch_add(1, Ordering::Relaxed);
+                        let (cycle, frame) = (n / frames.len(), n % frames.len());
+                        let bytes = shifted(&frames[frame], &spots[frame], cycle as i64, regions);
+                        let start = begun.elapsed();
+                        // A request that is refused past the end is given up, it wrote nothing.
+                        while let Err(e) = send(&mut grpc, bytes.clone()).await {
+                            assert!(e.contains("write buffer is full"), "request {n}: {e}");
+                            rejected.push(begun.elapsed().as_secs());
+                            if begun.elapsed() >= time {
+                                return (replies, rejected);
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        let end = begun.elapsed();
+                        replies.push(Reply {
+                            frame: n,
+                            start,
+                            end,
+                        });
+                    }
+                    (replies, rejected)
+                })
+            })
+            .collect();
+        let (mut replies, mut rejected) = (vec![], vec![]);
+        for task in tasks {
+            let (r, f) = task.await.unwrap();
+            replies.extend(r);
+            rejected.extend(f);
+        }
+        let seconds = begun.elapsed().as_secs_f64();
+        let load_cpu = server.cpu() - cpu;
+        sql("ADMIN flush_table('bench')").await;
+        let drained = begun.elapsed().as_secs_f64();
+        let drained_cpu = server.cpu() - cpu;
+        let mut per_second = vec![0u64; seconds as usize + 1];
+        let mut rejected_per_second = vec![0u64; seconds as usize + 1];
+        for r in &replies {
+            per_second[r.end.as_secs() as usize] += self.batch as u64;
+        }
+        for second in &rejected {
+            rejected_per_second[*second as usize] += 1;
+        }
+        let half = time / 3;
+        let late = replies.iter().filter(|r| r.start >= half);
+        let mut latencies: Vec<_> = late.map(|r| r.end - r.start).collect();
+        latencies.sort_unstable();
+        let quantile = |q: f64| match latencies.len() {
+            0 => 0.0,
+            n => latencies[((n - 1) as f64 * q) as usize].as_secs_f64() * 1e3,
+        };
+        let rows = replies.len() * self.batch;
+        json!({
+            "run": self.text, "rows": rows, "seconds": seconds, "drained_s": drained,
+            "rows_s": rows as f64 / seconds, "drained_rows_s": rows as f64 / drained,
+            "rejected": rejected.len(), "per_second": per_second,
+            "rejected_per_second": rejected_per_second, "cycles": next.load(Ordering::Relaxed) / frames.len(),
+            "p50_ms": quantile(0.5), "p99_ms": quantile(0.99),
+            "load_cpu_s": load_cpu, "drained_cpu_s": drained_cpu,
+        })
     }
 
     /// Every acknowledged request must be back with all its rows once.
@@ -345,7 +535,13 @@ impl Server {
     /// Seconds of user and system time.
     fn cpu(&self) -> f64 {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", self.0.id())) else {
-            return 0.0;
+            let times = Command::new("ps")
+                .args(["-o", "time=", "-p", &self.0.id().to_string()])
+                .output()
+                .unwrap();
+            let times = String::from_utf8(times.stdout).unwrap();
+            let parts = times.trim().split(':');
+            return parts.fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().unwrap());
         };
         let fields: Vec<_> = stat[stat.rfind(')').unwrap()..].split(' ').collect();
         (fields[12].parse::<f64>().unwrap() + fields[13].parse::<f64>().unwrap()) / 100.0
@@ -435,6 +631,84 @@ impl Decoder for RawCodec {
             .map(Some)
             .map_err(|e| tonic::Status::internal(e.to_string()))
     }
+}
+
+/// Where the timestamp of every row is in every frame, and its value.
+fn spots(frames: &[Bytes], threads: usize) -> Vec<Vec<(u32, i64)>> {
+    let mut all = vec![vec![]; frames.len()];
+    let part = frames.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (frames, all) in frames.chunks(part).zip(all.chunks_mut(part)) {
+            scope.spawn(move || {
+                for (frame, spots) in frames.iter().zip(all) {
+                    let mut from = 0;
+                    for ts in timestamps(frame) {
+                        // The first value of a row: the field of the timestamp, then the timestamp.
+                        let mut needle = Value {
+                            value_data: Some(ValueData::TimestampMillisecondValue(ts)),
+                        }
+                        .encode_to_vec();
+                        needle.insert(0, needle.len() as u8);
+                        from += frame[from..]
+                            .windows(needle.len())
+                            .position(|w| w == needle)
+                            .unwrap()
+                            + needle.len();
+                        spots.push(((from - 6) as u32, ts));
+                    }
+                    for cycle in [1, 7] {
+                        let moved: Vec<_> =
+                            spots.iter().map(|(_, ts)| shift(*ts, cycle, 8)).collect();
+                        assert_eq!(timestamps(&shifted(frame, spots, cycle, 8)), moved);
+                    }
+                }
+            });
+        }
+    });
+    all
+}
+
+fn timestamps(frame: &[u8]) -> Vec<i64> {
+    let Some(Request::RowInserts(inserts)) = GreptimeRequest::decode(frame).unwrap().request else {
+        unreachable!()
+    };
+    let rows = &inserts.inserts[0].rows.as_ref().unwrap().rows;
+    rows.iter()
+        .map(|row| match row.values[0].value_data {
+            Some(ValueData::TimestampMillisecondValue(ts)) => ts,
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+/// The time of a row in a later round over the frames. A row of the agent table moves inside its
+/// region (`regions` splits the hour), so batches spread over the regions as before and equal
+/// texts do not become neighbours. A metric (0) moves on by less than a scrape interval.
+fn shift(ts: i64, cycle: i64, regions: i64) -> i64 {
+    if regions == 0 {
+        return ts + cycle * 397;
+    }
+    let width = WINDOW / regions;
+    let start = T0 + (ts - T0) / width * width;
+    start + (ts - start + cycle * (width / 1000 * 618 + 1)) % width
+}
+
+fn shifted(frame: &Bytes, spots: &[(u32, i64)], cycle: i64, regions: i64) -> Bytes {
+    if cycle == 0 {
+        return frame.clone();
+    }
+    let mut bytes = frame.to_vec();
+    for (at, ts) in spots {
+        // Times of this century take six bytes.
+        let mut left = shift(*ts, cycle, regions) as u64;
+        for byte in &mut bytes[*at as usize..*at as usize + 6] {
+            *byte = left as u8 & 0x7f | 0x80;
+            left >>= 7;
+        }
+        bytes[*at as usize + 5] &= 0x7f;
+        debug_assert_eq!(left, 0);
+    }
+    bytes.into()
 }
 
 /// Every client has its own connection and sends the next frame once the last one is acknowledged.
@@ -542,6 +816,12 @@ async fn metrics() -> String {
     let keep = [
         "greptime_logstore_object_store_wal_",
         "greptime_mito_flush_requests_total",
+        "greptime_mito_flush_bytes_total",
+        "greptime_mito_write_reject_total",
+        "greptime_mito_compaction_requests_total",
+        "greptime_mito_compaction_total_elapsed_sum",
+        "greptime_mito_compaction_total_elapsed_count",
+        "greptime_mito_inflight_compaction_count",
         "greptime_mito_write_stall",
         "greptime_mito_write_buffer_bytes",
         "opendal_operation_duration_seconds_count",
