@@ -84,6 +84,12 @@ pub struct ObjectStoreWalConfig {
     /// may take the batch. The periodic and size triggers still apply.
     #[serde(with = "humantime_serde", skip_serializing_if = "Option::is_none")]
     pub durable_batch_wait: Option<Duration>,
+    /// Optional budget of objects a second for sealing durable batches early:
+    /// an idle upload slot takes the batch once this fraction of a second has
+    /// passed since the last seal of entries. The periodic and size triggers
+    /// still apply. Excludes [`durable_batch_wait`](Self::durable_batch_wait).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub durable_max_objects_per_second: Option<u32>,
     /// The max size of a single batch object, defaults to 8MiB.
     pub max_batch_bytes: ReadableSize,
     /// When an append returns, defaults to `durable`.
@@ -113,6 +119,7 @@ impl Default for ObjectStoreWalConfig {
             prefix: "wal".to_string(),
             flush_interval: Duration::from_millis(100),
             durable_batch_wait: None,
+            durable_max_objects_per_second: None,
             max_batch_bytes: ReadableSize::mb(8),
             ack_mode: AckMode::Durable,
             max_unpersisted_bytes: ReadableSize::mb(64),
@@ -159,6 +166,22 @@ impl ObjectStoreWalConfig {
                 field: "durable_batch_wait",
                 value: format!("{wait:?}"),
                 reason: "must be positive and shorter than flush_interval".to_string(),
+            });
+        }
+        if self.durable_max_objects_per_second == Some(0) {
+            return Err(InvalidSetting {
+                field: "durable_max_objects_per_second",
+                value: "0".to_string(),
+                reason: "must be greater than 0".to_string(),
+            });
+        }
+        if let Some(objects) = self.durable_max_objects_per_second
+            && self.durable_batch_wait.is_some()
+        {
+            return Err(InvalidSetting {
+                field: "durable_max_objects_per_second",
+                value: objects.to_string(),
+                reason: "must not be set together with durable_batch_wait".to_string(),
             });
         }
         if self.max_batch_bytes.as_bytes() == 0 {
@@ -265,6 +288,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Ok(()), cfg.validate());
+        let cfg = ObjectStoreWalConfig {
+            durable_max_objects_per_second: Some(160),
+            ..Default::default()
+        };
+        assert_eq!(Ok(()), cfg.validate());
         let config = ObjectStoreWalConfig {
             flush_interval: MIN_FLUSH_INTERVAL,
             ..Default::default()
@@ -278,6 +306,21 @@ mod tests {
         assert_eq!(Ok(()), config.validate());
 
         let cases = [
+            (
+                ObjectStoreWalConfig {
+                    durable_max_objects_per_second: Some(0),
+                    ..Default::default()
+                },
+                r#"durable_max_objects_per_second = "0": must be greater than 0"#,
+            ),
+            (
+                ObjectStoreWalConfig {
+                    durable_batch_wait: Some(Duration::from_micros(6250)),
+                    durable_max_objects_per_second: Some(160),
+                    ..Default::default()
+                },
+                r#"durable_max_objects_per_second = "160": must not be set together with durable_batch_wait"#,
+            ),
             (
                 ObjectStoreWalConfig {
                     flush_interval: Duration::from_millis(9),

@@ -483,6 +483,13 @@ overwrite_entry_start_id = false
 ## @toml2docs:none-default
 #+ durable_batch_wait = "25ms"
 
+## Optional budget of objects per second for sealing a durable batch early when an upload slot is free.
+## An append after an idle period seals at once. Under load, early seals start at least `1s / durable_max_objects_per_second` after the last one.
+## Omit it to disable early sealing. It must be greater than 0 and cannot be set together with `durable_batch_wait`. Size and periodic triggers still apply.
+## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
+## @toml2docs:none-default
+#+ durable_max_objects_per_second = 100
+
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).
 ## - `enqueued`: an append returns once its entries are admitted and their ids are assigned, and the object is created in the background. A crash loses the unpersisted backlog. `CREATE`, `ALTER` and `DROP` of a metric engine logical table wait until the metadata they write to the WAL is durable.

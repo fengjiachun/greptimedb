@@ -501,6 +501,8 @@ impl ObjectStoreLogStore {
             failed_deletes: HashSet::new(),
             flush_interval: config.flush_interval,
             durable_batch_wait: config.durable_batch_wait,
+            durable_max_objects_per_second: config.durable_max_objects_per_second,
+            entries_sealed_at: None,
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_tx,
             #[cfg(any(test, feature = "testing"))]
@@ -1951,6 +1953,9 @@ struct Actor {
     failed_deletes: HashSet<u64>,
     flush_interval: Duration,
     durable_batch_wait: Option<Duration>,
+    durable_max_objects_per_second: Option<u32>,
+    /// When a batch with entries was last sealed.
+    entries_sealed_at: Option<Instant>,
     #[cfg(any(test, feature = "testing"))]
     admitted_appends: watch::Sender<usize>,
     #[cfg(any(test, feature = "testing"))]
@@ -2057,8 +2062,9 @@ impl Actor {
     }
 
     /// Give durable appends a short coalescing window while an upload slot
-    /// is free. Count completed successors too: a slow head should grow the
-    /// open batch instead of a queue of small objects waiting to be indexed.
+    /// is free, or keep to the budget of objects a second. Count completed
+    /// successors too: a slow head should grow the open batch instead of a
+    /// queue of small objects waiting to be indexed.
     fn durable_seal_at(&self) -> Option<Instant> {
         if self.ack_mode != AckMode::Durable
             || self.sealed.len() >= MAX_IN_FLIGHT_CREATES
@@ -2067,8 +2073,14 @@ impl Actor {
         {
             return None;
         }
-        let wait = self.durable_batch_wait?;
-        self.open_batch.first_admitted_at()?.checked_add(wait)
+        let admitted_at = self.open_batch.first_admitted_at()?;
+        if let Some(objects) = self.durable_max_objects_per_second {
+            let next_at = self
+                .entries_sealed_at
+                .map(|sealed_at| sealed_at + Duration::from_secs(1) / objects);
+            return Some(next_at.map_or(admitted_at, |at| at.max(admitted_at)));
+        }
+        admitted_at.checked_add(self.durable_batch_wait?)
     }
 
     fn publish_queue(&mut self) {
@@ -2384,6 +2396,10 @@ impl Actor {
                 .build(),
             );
         }
+        let sealed_at = Instant::now();
+        if !entries.is_empty() {
+            self.entries_sealed_at = Some(sealed_at);
+        }
         self.sealed.push_back(SealedBatch {
             object_seq,
             reclaim_boundary: self.reclaim_boundary,
@@ -2403,7 +2419,7 @@ impl Actor {
                 })
                 .collect(),
             first_admitted_at,
-            sealed_at: Instant::now(),
+            sealed_at,
             attempts: 0,
             waiters: std::mem::take(&mut self.pending),
             // Their records were pending, so the batch carries them.
@@ -7897,6 +7913,73 @@ mod tests {
             assert_eq!(id(1, 2), second.await.unwrap().last_entry_ids[&region(1)]);
             store.stop().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_durable_object_budget_spaces_seals() {
+        let _serialized = SERIALIZED.lock().await;
+        let cfg = ObjectStoreWalConfig {
+            durable_max_objects_per_second: Some(1),
+            ..manual()
+        };
+        let gap = Duration::from_secs(1);
+        let store = open(memory_store(), &cfg).await;
+        store.hold_creates();
+        // The last seal is longer ago than the gap. The actor seals the
+        // append in its next turn, so the deadline is read in the turn that
+        // admits it.
+        let (sender, first) = oneshot::channel();
+        let lone = entry(&store, region(1), "a1");
+        let deadline = inspect_actor(&store, move |a| {
+            assert_eq!(None, a.durable_seal_at());
+            a.entries_sealed_at = Instant::now().checked_sub(gap * 2);
+            let response = AppendResponse {
+                sender,
+                requested_at: Instant::now(),
+                charge: None,
+            };
+            a.admit(vec![lone], response);
+            a.durable_seal_at().unwrap()
+        })
+        .await;
+        assert!(deadline <= Instant::now());
+        timeout(WAIT, store.wait_for_parked_creates(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The next append waits for the gap after that seal.
+        let mut tickets = Vec::new();
+        tickets.push(submit(&store, region(1), "a2").await);
+        store.wait_for_admitted_appends(2).await.unwrap();
+        let (sealed_at, deadline) = inspect_actor(&store, |a| {
+            (a.sealed.back().unwrap().sealed_at, a.durable_seal_at())
+        })
+        .await;
+        assert_eq!(Some(sealed_at + gap), deadline);
+
+        // No upload slot is free.
+        for count in 2..=MAX_IN_FLIGHT_CREATES {
+            inspect_actor(&store, |a| a.flush_open_batch()).await;
+            store.wait_for_parked_creates(count).await.unwrap();
+            tickets.push(submit(&store, region(1), "a3").await);
+            store.wait_for_admitted_appends(count + 1).await.unwrap();
+        }
+        assert_eq!(
+            None,
+            inspect_actor(&store, |a| {
+                assert!(!a.open_batch.is_empty());
+                a.durable_seal_at()
+            })
+            .await
+        );
+
+        store.release_creates();
+        timeout(WAIT, first).await.unwrap().unwrap().unwrap();
+        for ticket in tickets {
+            timeout(WAIT, ticket).await.unwrap().unwrap();
+        }
+        store.stop().await.unwrap();
     }
 
     #[tokio::test]

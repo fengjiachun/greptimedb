@@ -334,11 +334,10 @@ max_batch_bytes = "4MB"
         assert_eq!(config.prefix, "wal");
         assert_eq!(config.flush_interval, Duration::from_millis(100));
         assert_eq!(config.durable_batch_wait, None);
-        assert!(
-            !toml::to_string(config)
-                .unwrap()
-                .contains("durable_batch_wait")
-        );
+        assert_eq!(config.durable_max_objects_per_second, None);
+        let serialized = toml::to_string(config).unwrap();
+        assert!(!serialized.contains("durable_batch_wait"));
+        assert!(!serialized.contains("durable_max_objects_per_second"));
         assert_eq!(config.max_batch_bytes, ReadableSize::mb(8));
         assert_eq!(config.ack_mode, AckMode::Durable);
         assert_eq!(config.max_unpersisted_bytes, ReadableSize::mb(64));
@@ -370,6 +369,7 @@ max_batch_bytes = "4MB"
             prefix: "cluster-a/wal".to_string(),
             flush_interval: Duration::from_millis(500),
             durable_batch_wait: Some(Duration::from_millis(25)),
+            durable_max_objects_per_second: None,
             max_batch_bytes: ReadableSize::mb(4),
             ack_mode: AckMode::Enqueued,
             max_unpersisted_bytes: ReadableSize::mb(32),
@@ -388,6 +388,25 @@ max_batch_bytes = "4MB"
         assert_eq!(table["max_unpersisted_bytes"].as_str(), Some("32MiB"));
         assert_eq!(table["max_unpersisted_age"].as_str(), Some("4s"));
         assert_eq!(table["accept_missing_history"].as_bool(), Some(true));
+        assert_eq!(
+            datanode_wal_config,
+            toml::from_str::<DatanodeWalConfig>(&serialized).unwrap()
+        );
+
+        let toml_str = r#"
+            provider = "experimental_object_store"
+            durable_max_objects_per_second = 160
+        "#;
+        let datanode_wal_config: DatanodeWalConfig = toml::from_str(toml_str).unwrap();
+        let expected = ObjectStoreWalConfig {
+            durable_max_objects_per_second: Some(160),
+            ..Default::default()
+        };
+        assert_eq!(
+            datanode_wal_config,
+            DatanodeWalConfig::ObjectStore(expected)
+        );
+        let serialized = toml::to_string(&datanode_wal_config).unwrap();
         assert_eq!(
             datanode_wal_config,
             toml::from_str::<DatanodeWalConfig>(&serialized).unwrap()
