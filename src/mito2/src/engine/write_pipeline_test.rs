@@ -23,10 +23,12 @@ use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_time::util::current_time_millis;
+use common_wal::config::object_store::ObjectStoreWalConfig;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema as DtColumnSchema;
 use log_store::ObjectStoreLogStore;
 use log_store::noop::log_store::NoopLogStore;
+use rstest::rstest;
 use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{
@@ -268,6 +270,49 @@ async fn test_worker_splits_large_queued_writes_into_appends() {
     assert_eq!(6, region.version_control.committed_sequence());
     reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
     assert_eq!(6, count_rows(&engine, region_id).await);
+}
+
+/// The size of an append follows the size of a batch of the WAL.
+#[rstest]
+#[case::default(wal_config().max_batch_bytes, 2)]
+#[case::smaller(ReadableSize::mb(4), 3)]
+#[tokio::test]
+async fn test_worker_splits_queued_writes_at_the_batch_size(
+    #[case] max_batch_bytes: ReadableSize,
+    #[case] appends: usize,
+) {
+    let mut env = TestEnv::with_prefix("pipeline-splits-batch-size").await;
+    let config = MitoConfig {
+        num_workers: 1,
+        ..Default::default()
+    };
+    let wal_config = ObjectStoreWalConfig {
+        max_batch_bytes,
+        ..wal_config()
+    };
+    let (engine, log_store) = env
+        .create_engine_with_object_store_wal(config, &wal_config)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let worker = engine.inner.workers.worker(region_id);
+
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let mut writes = vec![put_range(&engine, region_id, &schema, 0, 1)];
+    wait_paused(paused).await;
+    for i in 1..4 {
+        let rows = build_rows_for_key(&i.to_string().repeat(3 << 20), i, i + 1, i);
+        writes.push(put(&engine, region_id, rows_of(&schema, rows), false));
+        wait_until(|| worker.queued_requests() == i).await;
+    }
+    resume.send(()).unwrap();
+    for write in writes {
+        assert_eq!(1, wait_written(write).await);
+    }
+    // An append has one entry of the region.
+    let entries = stored_entry_ids(&log_store, region_id).await;
+    assert_eq!(1 + appends, entries.len());
 }
 
 /// Stalled writes go into appends of the same size once they go on.

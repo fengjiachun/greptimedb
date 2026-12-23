@@ -1145,6 +1145,14 @@ impl LogStore for ObjectStoreLogStore {
             .flush_candidates(FLUSH_OBJECT_THRESHOLD)
     }
 
+    /// Returns the size limit of a batch, as one append goes into one object.
+    /// The result stays well below the budget of pending bytes, because a
+    /// larger append is refused.
+    fn max_append_bytes(&self) -> Option<usize> {
+        let batch = self.config.max_batch_bytes.as_bytes();
+        Some(batch.min(MAX_PENDING_APPEND_BYTES as u64 / 2) as usize)
+    }
+
     /// Stops the store. While the I/O permit remains valid, creates in flight
     /// run to completion and acknowledge their entries if they succeed; in
     /// the `enqueued` mode the remaining

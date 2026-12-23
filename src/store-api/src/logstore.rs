@@ -66,6 +66,12 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
         Vec::new()
     }
 
+    /// Returns the size a caller should keep one append to by splitting its
+    /// entries, a single entry aside. The default has no preference.
+    fn max_append_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Resolves a metadata provider into the namespace used by this store.
     /// Backends with node-local namespaces validate the configured root here.
     /// Providers already naming a concrete namespace remain compatible.

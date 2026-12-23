@@ -49,9 +49,6 @@ use crate::sst::FormatType;
 use crate::wal::{Wal, WalTicket};
 use crate::worker::{RegionWorkerLoop, WorkerId};
 
-/// The size of write requests, before compression, that go into one append to an object store WAL.
-const MAX_OBJECT_WAL_APPEND_BYTES: usize = 8 * 1024 * 1024;
-
 /// Writes of a worker that may convert at a time while their appends are in flight.
 const MAX_PREPARATIONS: usize = 4;
 
@@ -91,10 +88,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Returns how many of the first requests to append to an object store WAL together, if there
     /// are more. The WAL uploads several appends at a time, but each of them in one upload.
     fn split_for_object_wal(&self, requests: &[SenderWriteRequest]) -> Option<usize> {
+        let max_bytes = self.wal.store().max_append_bytes()?;
         let sizes = requests
             .iter()
             .map(|sender_req| sender_req.request.estimated_size());
-        let len = append_len(sizes);
+        let len = append_len(sizes, max_bytes);
         let uses_object_wal = |sender_req: &SenderWriteRequest| {
             let region = self.regions.get_region(sender_req.request.region_id);
             region.is_some_and(|region| matches!(region.provider, Provider::ObjectStore(_)))
@@ -1148,14 +1146,13 @@ impl InFlightWrites {
     }
 }
 
-/// Returns how many of the first requests of the given sizes fit in [MAX_OBJECT_WAL_APPEND_BYTES],
-/// but at least one.
-fn append_len(sizes: impl Iterator<Item = usize>) -> usize {
+/// Returns how many of the first requests of the given sizes fit in `max_bytes`, but at least one.
+fn append_len(sizes: impl Iterator<Item = usize>, max_bytes: usize) -> usize {
     let mut bytes = 0;
     sizes
         .take_while(|size| {
             bytes += size;
-            bytes <= MAX_OBJECT_WAL_APPEND_BYTES
+            bytes <= max_bytes
         })
         .count()
         .max(1)
@@ -1525,6 +1522,10 @@ pub(crate) mod tests {
     #[async_trait::async_trait]
     impl LogStore for MockLogStore {
         type Error = LogStoreError;
+
+        fn max_append_bytes(&self) -> Option<usize> {
+            Some(8 * 1024 * 1024)
+        }
 
         async fn stop(&self) -> LogStoreResult<()> {
             Ok(())
