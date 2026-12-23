@@ -1145,12 +1145,12 @@ impl LogStore for ObjectStoreLogStore {
             .flush_candidates(FLUSH_OBJECT_THRESHOLD)
     }
 
-    /// Returns the size limit of a batch, as one append goes into one object.
-    /// The result stays well below the budget of pending bytes, because a
-    /// larger append is refused.
+    /// Returns the size limit of a batch, but at most a sixteenth of the
+    /// budget of pending bytes. A caller sizes an append by an estimate, and
+    /// an append whose buffers exceed that budget is refused.
     fn max_append_bytes(&self) -> Option<usize> {
         let batch = self.config.max_batch_bytes.as_bytes();
-        Some(batch.min(MAX_PENDING_APPEND_BYTES as u64 / 2) as usize)
+        Some(batch.min(MAX_PENDING_APPEND_BYTES as u64 / 16) as usize)
     }
 
     /// Stops the store. While the I/O permit remains valid, creates in flight
@@ -7919,6 +7919,20 @@ mod tests {
             store.seal_open_batch().await.unwrap();
             assert_eq!(id(1, 1), first.await.unwrap().last_entry_ids[&region(1)]);
             assert_eq!(id(1, 2), second.await.unwrap().last_entry_ids[&region(1)]);
+            store.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_max_append_bytes_follows_the_batch_size_up_to_a_cap() {
+        let _serialized = SERIALIZED.lock().await;
+        for (max_batch_bytes, expected) in [(4, 4 << 20), (8, 8 << 20), (64, 8 << 20)] {
+            let cfg = ObjectStoreWalConfig {
+                max_batch_bytes: ReadableSize::mb(max_batch_bytes),
+                ..manual()
+            };
+            let store = open(memory_store(), &cfg).await;
+            assert_eq!(Some(expected), store.max_append_bytes());
             store.stop().await.unwrap();
         }
     }

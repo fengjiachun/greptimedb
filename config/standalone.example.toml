@@ -484,8 +484,9 @@ overwrite_entry_start_id = false
 #+ durable_batch_wait = "25ms"
 
 ## Optional budget of objects per second for sealing a durable batch early when an upload slot is free.
-## An append after an idle period seals at once. Under load, early seals start at least `1s / durable_max_objects_per_second` after the last one.
-## Omit it to disable early sealing. It must be greater than 0 and cannot be set together with `durable_batch_wait`. Size and periodic triggers still apply.
+## An append after an idle period seals at once. Under load, an early seal starts at least `1s / durable_max_objects_per_second` after the last seal that carried entries.
+## Omit it to disable early sealing. It must be greater than 0 and cannot be set together with `durable_batch_wait`.
+## Size and periodic triggers still apply, so a busy store creates about one object per `flush_interval` even with a smaller budget.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
 ## @toml2docs:none-default
 #+ durable_max_objects_per_second = 100
