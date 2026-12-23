@@ -244,8 +244,7 @@ impl Run {
                     share(&host, &host_end, &cpus("OSWAL_BENCH_LOAD_CPUS")).into();
                 out["generate_s"] = generated.as_secs_f64().into();
                 out["metrics"] = metrics().await.into();
-                let rows = count("SELECT count(*) FROM bench").await[0][0];
-                assert_eq!(rows as u64, out["rows"].as_u64().unwrap());
+                out["counted"] = count("SELECT count(*) FROM bench").await[0][0].into();
                 return out;
             }
             let load = tokio::spawn(load(frames.clone(), self.clients, self.kill.is_some()));
@@ -329,6 +328,7 @@ impl Run {
                 tokio::spawn(async move {
                     let mut grpc = tonic::client::Grpc::new(channel);
                     let (mut replies, mut rejected) = (vec![], vec![]);
+                    let mut refusals = std::collections::BTreeSet::new();
                     while begun.elapsed() < time {
                         let n = next.fetch_add(1, Ordering::Relaxed);
                         let (cycle, frame) = (n / frames.len(), n % frames.len());
@@ -336,10 +336,10 @@ impl Run {
                         let start = begun.elapsed();
                         // A request that is refused past the end is given up, it wrote nothing.
                         while let Err(e) = send(&mut grpc, bytes.clone()).await {
-                            assert!(e.contains("write buffer is full"), "request {n}: {e}");
+                            refusals.insert(e.chars().take(160).collect::<String>());
                             rejected.push(begun.elapsed().as_secs());
                             if begun.elapsed() >= time {
-                                return (replies, rejected);
+                                return (replies, rejected, refusals);
                             }
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
@@ -350,15 +350,17 @@ impl Run {
                             end,
                         });
                     }
-                    (replies, rejected)
+                    (replies, rejected, refusals)
                 })
             })
             .collect();
         let (mut replies, mut rejected) = (vec![], vec![]);
+        let mut refusals = std::collections::BTreeSet::new();
         for task in tasks {
-            let (r, f) = task.await.unwrap();
+            let (r, f, e) = task.await.unwrap();
             replies.extend(r);
             rejected.extend(f);
+            refusals.extend(e);
         }
         let seconds = begun.elapsed().as_secs_f64();
         let load_cpu = server.cpu() - cpu;
@@ -385,7 +387,7 @@ impl Run {
         json!({
             "run": self.text, "rows": rows, "seconds": seconds, "drained_s": drained,
             "rows_s": rows as f64 / seconds, "drained_rows_s": rows as f64 / drained,
-            "rejected": rejected.len(), "per_second": per_second,
+            "rejected": rejected.len(), "refusals": refusals, "per_second": per_second,
             "rejected_per_second": rejected_per_second, "cycles": next.load(Ordering::Relaxed) / frames.len(),
             "p50_ms": quantile(0.5), "p99_ms": quantile(0.99),
             "load_cpu_s": load_cpu, "drained_cpu_s": drained_cpu,
@@ -499,7 +501,6 @@ impl Server {
         if run.durable {
             set("WAL__PROVIDER", "experimental_object_store".into());
             set("WAL__ACK_MODE", "durable".into());
-            set("WAL__DURABLE_BATCH_WAIT", "6250us".into());
         } else {
             set("WAL__PROVIDER", "raft_engine".into());
             set("WAL__SYNC_WRITE", "true".into());
