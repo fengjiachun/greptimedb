@@ -1699,8 +1699,6 @@ struct Unencoded {
     releases: BTreeMap<RegionId, EntryId>,
 }
 
-/// A sealed batch that holds its object sequence and waits to be encoded,
-/// created, indexed and acknowledged.
 /// Ticks of the flush interval over which [`WaitingWriters`] compares its
 /// two rates.
 const WAITING_WRITERS_WINDOW: usize = 20;
@@ -1817,12 +1815,16 @@ impl WaitingWriters {
                 EarlySeal::Looking { ticks: ticks + 1 }
             }
             EarlySeal::Looking { .. } => {
-                if self.wait(WAITING_WRITERS_LOOK - WAITING_WRITERS_SETTLE) {
+                let look = WAITING_WRITERS_LOOK - WAITING_WRITERS_SETTLE;
+                if self.wait(look) {
                     self.hold = (self.hold * 2).min(MAX_WAITING_WRITERS_HOLD);
                     EarlySeal::On {
                         until: now + self.hold,
                     }
                 } else {
+                    // The ticks before the look were measured with early
+                    // sealing: the next decision must not count them.
+                    self.recent.drain(..self.recent.len() - look);
                     self.hold = WAITING_WRITERS_HOLD;
                     EarlySeal::Off
                 }
@@ -1856,6 +1858,8 @@ impl WaitingWriters {
     }
 }
 
+/// A sealed batch that holds its object sequence and waits to be encoded,
+/// created, indexed and acknowledged.
 struct SealedBatch {
     object_seq: u64,
     reclaim_boundary: u64,
@@ -2227,15 +2231,17 @@ impl Actor {
                     None => return,
                 },
             }
-            self.writers.observe(
-                Instant::now(),
-                self.sealed.iter().any(|batch| !batch.waiters.is_empty()),
-            );
+            self.observe_writers();
             if self.finish_stop() {
                 return;
             }
             self.publish_queue();
         }
+    }
+
+    fn observe_writers(&mut self) {
+        let waiting = self.sealed.iter().any(|batch| !batch.waiters.is_empty());
+        self.writers.observe(Instant::now(), waiting);
     }
 
     /// Give durable appends a short coalescing window while an upload slot
@@ -2387,6 +2393,9 @@ impl Actor {
                 return;
             }
         };
+        // Batches may have been sealed or acknowledged earlier in this turn
+        // of the loop.
+        self.observe_writers();
         self.writers
             .appended(self.open_batch.estimated_bytes() - bytes_before);
         for (region_id, entry_id) in &last_entry_ids {
@@ -8101,14 +8110,45 @@ mod tests {
     /// One tick of `writers`: the first half without sealed entries, the
     /// second with them, and the bytes appended in each half.
     fn wait_tick(writers: &mut WaitingWriters, now: &mut Instant, idle: usize, waiting: usize) {
-        let half = Duration::from_millis(50);
+        split_tick(writers, now, 50, idle, waiting);
+    }
+
+    /// One tick of `writers` of which the first `idle_ms` are without sealed
+    /// entries.
+    fn split_tick(
+        writers: &mut WaitingWriters,
+        now: &mut Instant,
+        idle_ms: u64,
+        idle: usize,
+        waiting: usize,
+    ) {
         writers.appended(idle);
-        *now += half;
+        *now += Duration::from_millis(idle_ms);
         writers.observe(*now, true);
         writers.appended(waiting);
-        *now += half;
+        *now += Duration::from_millis(100 - idle_ms);
         writers.observe(*now, false);
         writers.tick(*now);
+    }
+
+    /// Ticks until `writers` seals early, then until it stops, and returns
+    /// for how long it did.
+    fn early_seal_time(
+        writers: &mut WaitingWriters,
+        now: &mut Instant,
+        tick: impl Fn(&mut WaitingWriters, &mut Instant),
+    ) -> Duration {
+        let mut ticks = 0;
+        while !writers.seals_early() {
+            tick(writers, now);
+            ticks += 1;
+            assert!(ticks <= WAITING_WRITERS_WINDOW);
+        }
+        let on_at = *now;
+        while writers.seals_early() {
+            tick(writers, now);
+        }
+        *now - on_at
     }
 
     #[test]
@@ -8154,8 +8194,86 @@ mod tests {
     }
 
     #[test]
+    fn test_waiting_writers_are_those_that_append_under_half_as_fast() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        for _ in 0..2 * WAITING_WRITERS_WINDOW {
+            wait_tick(&mut writers, &mut now, 2000, 1200);
+            assert!(!writers.seals_early());
+        }
+        for _ in 0..WAITING_WRITERS_WINDOW {
+            wait_tick(&mut writers, &mut now, 2000, 800);
+        }
+        assert!(writers.seals_early());
+    }
+
+    #[test]
+    fn test_waiting_writers_hold_early_sealing_longer_each_time_up_to_a_limit() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        let tick = |writers: &mut WaitingWriters, now: &mut Instant| {
+            wait_tick(writers, now, 2000, 0);
+        };
+        for seconds in [8, 16, 32, 64, 64] {
+            let held = early_seal_time(&mut writers, &mut now, tick);
+            assert_eq!(Duration::from_secs(seconds), held);
+        }
+    }
+
+    #[test]
+    fn test_waiting_writers_leave_the_start_of_a_look_out() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        let tick = |writers: &mut WaitingWriters, now: &mut Instant| {
+            wait_tick(writers, now, 2000, 0);
+        };
+        early_seal_time(&mut writers, &mut now, tick);
+        // Batches that were sealed early are still acknowledged in the first
+        // ticks of the look, which lets the writers append meanwhile.
+        for _ in 0..2 {
+            wait_tick(&mut writers, &mut now, 2000, 20000);
+        }
+        for _ in 2..10 {
+            assert!(!writers.seals_early());
+            wait_tick(&mut writers, &mut now, 2000, 0);
+        }
+        assert!(writers.seals_early());
+    }
+
+    #[test]
+    fn test_waiting_writers_forget_early_sealing_after_a_look_that_ends_it() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        for _ in 0..WAITING_WRITERS_WINDOW {
+            wait_tick(&mut writers, &mut now, 2000, 0);
+        }
+        // With early sealing entries wait most of the time and little is
+        // appended meanwhile, which says nothing about the writers.
+        while writers.seals_early() {
+            split_tick(&mut writers, &mut now, 10, 1000, 0);
+        }
+        // The writers send at times of their own by the time of the look.
+        for _ in 0..WAITING_WRITERS_LOOK + 2 * WAITING_WRITERS_WINDOW {
+            assert!(!writers.seals_early());
+            wait_tick(&mut writers, &mut now, 1000, 1000);
+        }
+    }
+
+    #[test]
     fn test_waiting_writers_need_both_kinds_of_time() {
         let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        // Under a tenth of the time without sealed entries, or with them,
+        // is too little to take a rate from.
+        for _ in 0..2 * WAITING_WRITERS_WINDOW {
+            split_tick(&mut writers, &mut now, 5, 1000, 1000);
+            assert!(!writers.seals_early());
+        }
+        let mut writers = WaitingWriters::new(now);
+        for _ in 0..2 * WAITING_WRITERS_WINDOW {
+            split_tick(&mut writers, &mut now, 95, 2000, 0);
+            assert!(!writers.seals_early());
+        }
         let mut writers = WaitingWriters::new(now);
         // A server that is the bottleneck always has sealed entries waiting:
         // there is no time without them to compare with.
@@ -8171,6 +8289,49 @@ mod tests {
             wait_tick(&mut writers, &mut now, 0, 0);
             assert!(!writers.seals_early());
         }
+    }
+
+    #[tokio::test]
+    async fn test_actor_counts_the_time_and_bytes_of_waiting_writers_each_tick() {
+        let _serialized = SERIALIZED.lock().await;
+        let cfg = serde_json::from_value(serde_json::json!({
+            "flush_interval": "10ms",
+        }))
+        .unwrap();
+        let store = open(memory_store(), &cfg).await;
+        store.hold_creates();
+        // The tick seals the append, whose create is held.
+        let first = submit(&store, region(1), "a1").await;
+        store.wait_for_parked_creates(1).await.unwrap();
+        let second = submit(&store, region(1), "a2").await;
+        store.wait_for_admitted_appends(2).await.unwrap();
+        let counted = |a: &mut Actor| {
+            let ticks = a.writers.recent.iter();
+            ticks.fold(WaitSpan::default(), |mut sum, tick| {
+                sum.waiting += tick.waiting;
+                sum.waiting_bytes += tick.waiting_bytes;
+                sum.idle_bytes += tick.idle_bytes;
+                sum
+            })
+        };
+        let sum = timeout(WAIT, async {
+            loop {
+                let sum = inspect_actor(&store, counted).await;
+                if sum.waiting_bytes > 0 {
+                    return sum;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(sum.idle_bytes > 0);
+        assert!(!sum.waiting.is_zero());
+
+        store.release_creates();
+        timeout(WAIT, first).await.unwrap().unwrap();
+        timeout(WAIT, second).await.unwrap().unwrap();
+        store.stop().await.unwrap();
     }
 
     #[tokio::test]
