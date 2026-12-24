@@ -1700,26 +1700,84 @@ struct Unencoded {
 }
 
 /// Ticks of the flush interval over which [`WaitingWriters`] compares its
-/// two rates.
+/// two rates. It goes back further, up to [`MAX_WAITING_WRITERS_WINDOW`],
+/// while the arrivals are too few.
 const WAITING_WRITERS_WINDOW: usize = 20;
-/// Ticks without early sealing after which [`WaitingWriters`] decides again.
+const MAX_WAITING_WRITERS_WINDOW: usize = 200;
+/// Appends closer than this to the last one counted are one arrival with it:
+/// the appends of one request to several regions come together.
+const WAITING_WRITERS_ARRIVAL: Duration = Duration::from_millis(1);
+/// Arrivals that would have come while sealed entries waited, had they come
+/// as fast as while none did, below which [`WaitingWriters`] does not
+/// compare the two rates.
+const WAITING_WRITERS_EVIDENCE: f64 = 64.0;
+/// The writers wait when bytes come under this many times as fast while
+/// sealed entries wait as while none do.
+const WAITING_WRITERS_START: f64 = 0.5;
+/// What it takes for a look to keep early sealing, in place of
+/// [`WAITING_WRITERS_START`]. Many waiting writers come close to this: while
+/// the entries of some wait, others append. Writers that send at times of
+/// their own are at one.
+const WAITING_WRITERS_KEEP: f64 = 0.9;
+/// Ticks without early sealing after which [`WaitingWriters`] decides again,
+/// or more while it cannot tell, and ticks with it for which it tries.
 const WAITING_WRITERS_LOOK: usize = 10;
-/// Ticks at the start of a look that are left out, because they still show
-/// the effect of early sealing.
+/// Ticks at the start of a look or a try that are left out, because they
+/// still show the effect of the sealing before.
 const WAITING_WRITERS_SETTLE: usize = 2;
 /// How long early sealing lasts before the first look. A look that confirms
 /// it doubles the time, up to [`MAX_WAITING_WRITERS_HOLD`].
 const WAITING_WRITERS_HOLD: Duration = Duration::from_secs(8);
 const MAX_WAITING_WRITERS_HOLD: Duration = Duration::from_secs(64);
+/// How long after a look that ended early sealing it is tried again. A try
+/// that changes nothing doubles the time, up to
+/// [`MAX_WAITING_WRITERS_TRY_PERIOD`].
+const WAITING_WRITERS_TRY_PERIOD: Duration = Duration::from_secs(8);
+const MAX_WAITING_WRITERS_TRY_PERIOD: Duration = Duration::from_secs(64);
+/// A change in the bytes a second counts only above this, over the square
+/// root of the arrivals it is taken from.
+const WAITING_WRITERS_CHANCE: f64 = 4.0;
+/// A change in the bytes a second since the last try, without early sealing,
+/// that brings the next try forward.
+const WAITING_WRITERS_JUMP: f64 = 0.3;
 
-/// Time passed and bytes appended, apart for the time sealed entries waited
-/// for their acknowledgement and the time none did.
+/// Time passed, bytes appended and arrivals, apart for the time sealed
+/// entries waited for their acknowledgement and the time none did.
 #[derive(Clone, Copy, Default)]
 struct WaitSpan {
     waiting: Duration,
     waiting_bytes: u64,
+    waiting_arrivals: u64,
     idle: Duration,
     idle_bytes: u64,
+    idle_arrivals: u64,
+}
+
+impl WaitSpan {
+    fn add(&mut self, other: &WaitSpan) {
+        self.waiting += other.waiting;
+        self.waiting_bytes += other.waiting_bytes;
+        self.waiting_arrivals += other.waiting_arrivals;
+        self.idle += other.idle;
+        self.idle_bytes += other.idle_bytes;
+        self.idle_arrivals += other.idle_arrivals;
+    }
+
+    fn bytes_per_second(&self) -> f64 {
+        let seconds = (self.waiting + self.idle).as_secs_f64();
+        (self.waiting_bytes + self.idle_bytes) as f64 / seconds.max(f64::MIN_POSITIVE)
+    }
+
+    fn arrivals(&self) -> u64 {
+        self.waiting_arrivals + self.idle_arrivals
+    }
+
+    /// Whether bytes come faster here than in `other`, by more than chance.
+    fn faster_than(&self, other: &WaitSpan) -> bool {
+        let arrivals = self.arrivals().min(other.arrivals());
+        let least = WAITING_WRITERS_CHANCE / (arrivals as f64).sqrt();
+        arrivals > 0 && self.bytes_per_second() > other.bytes_per_second() * (1.0 + least)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1728,32 +1786,60 @@ enum EarlySeal {
     On {
         until: Instant,
     },
-    /// Off to measure again, for this many ticks so far.
+    /// Off to measure again, for this many ticks so far, after `before`.
     Looking {
         ticks: usize,
+        before: WaitSpan,
+    },
+    /// On to see whether more comes, for this many ticks so far, after
+    /// `before`.
+    Trying {
+        ticks: usize,
+        before: WaitSpan,
     },
 }
 
 /// Tells whether the writers wait for the WAL, which is when sealing a batch
-/// early raises their throughput.
+/// early raises their throughput. It watches, which costs nothing, and tries
+/// what watching cannot show.
 ///
-/// A writer that sends its next request once the last one is answered
-/// cannot append while its entries wait for their acknowledgement. Writers
-/// that send at times of their own still do. So the bytes a second appended
-/// while sealed entries wait are set against the bytes a second appended
-/// while none do, over the last [`WAITING_WRITERS_WINDOW`] ticks: under half
-/// means the writers wait. With early sealing entries wait most of the time
-/// and the two rates no longer tell, so it is switched off every so often
-/// for [`WAITING_WRITERS_LOOK`] ticks to measure again.
+/// Watching: a writer that sends its next request once the last one is
+/// answered cannot append while its entries wait for their acknowledgement.
+/// Writers that send at times of their own still do. So the bytes a second
+/// appended while sealed entries wait are set against the bytes a second
+/// appended while none do, over the last [`WAITING_WRITERS_WINDOW`] ticks
+/// or as many more as it takes to see enough arrivals: under
+/// [`WAITING_WRITERS_START`] means the writers wait.
+///
+/// Trying: many waiting writers send so evenly that appends do not pause,
+/// and a fast object store leaves little time with sealed entries to watch.
+/// So every so often, and at once when the load has changed, batches seal
+/// early for [`WAITING_WRITERS_LOOK`] ticks: more bytes a second than before
+/// means the writers wait.
+///
+/// With early sealing entries wait most of the time and watching no longer
+/// tells, so it is switched off every so often for a look of
+/// [`WAITING_WRITERS_LOOK`] ticks, or more while those cannot tell. It comes
+/// back when the look shows waiting writers, for which
+/// [`WAITING_WRITERS_KEEP`] is enough, or fewer bytes a second.
 struct WaitingWriters {
     /// Start of the time not counted yet.
     since: Instant,
     /// Whether sealed entries have waited since then.
     waiting: bool,
+    /// When the last arrival was counted.
+    arrived: Instant,
     tick: WaitSpan,
     recent: VecDeque<WaitSpan>,
     early_seal: EarlySeal,
     hold: Duration,
+    try_period: Duration,
+    next_try: Instant,
+    /// The time before which a change of load does not bring a try forward:
+    /// [`WAITING_WRITERS_TRY_PERIOD`] after the last one that it did.
+    soonest_try: Instant,
+    /// Bytes a second without early sealing when it was last tried or ended.
+    tried_at: Option<f64>,
 }
 
 impl WaitingWriters {
@@ -1761,10 +1847,15 @@ impl WaitingWriters {
         Self {
             since: now,
             waiting: false,
+            arrived: now,
             tick: WaitSpan::default(),
-            recent: VecDeque::with_capacity(WAITING_WRITERS_WINDOW),
+            recent: VecDeque::with_capacity(MAX_WAITING_WRITERS_WINDOW),
             early_seal: EarlySeal::Off,
             hold: WAITING_WRITERS_HOLD,
+            try_period: WAITING_WRITERS_TRY_PERIOD,
+            next_try: now + WAITING_WRITERS_TRY_PERIOD,
+            soonest_try: now,
+            tried_at: None,
         }
     }
 
@@ -1781,11 +1872,18 @@ impl WaitingWriters {
         self.waiting = waiting;
     }
 
+    /// Counts an append at the time last observed.
     fn appended(&mut self, bytes: usize) {
+        let arrival = self.since.duration_since(self.arrived) >= WAITING_WRITERS_ARRIVAL;
+        if arrival {
+            self.arrived = self.since;
+        }
         if self.waiting {
             self.tick.waiting_bytes += bytes as u64;
+            self.tick.waiting_arrivals += arrival as u64;
         } else {
             self.tick.idle_bytes += bytes as u64;
+            self.tick.idle_arrivals += arrival as u64;
         }
     }
 
@@ -1797,35 +1895,61 @@ impl WaitingWriters {
         METRIC_OBJECT_STORE_WAL_WAITING_APPENDED_BYTES_TOTAL.inc_by(tick.waiting_bytes);
         METRIC_OBJECT_STORE_WAL_IDLE_SECONDS_TOTAL.inc_by(tick.idle.as_secs_f64());
         METRIC_OBJECT_STORE_WAL_IDLE_APPENDED_BYTES_TOTAL.inc_by(tick.idle_bytes);
-        if self.recent.len() == WAITING_WRITERS_WINDOW {
+        if self.recent.len() == MAX_WAITING_WRITERS_WINDOW {
             self.recent.pop_front();
         }
         self.recent.push_back(tick);
+        let settled = WAITING_WRITERS_LOOK - WAITING_WRITERS_SETTLE;
         self.early_seal = match self.early_seal {
-            EarlySeal::Off
-                if self.recent.len() == WAITING_WRITERS_WINDOW
-                    && self.wait(WAITING_WRITERS_WINDOW) =>
-            {
-                EarlySeal::On {
-                    until: now + self.hold,
+            EarlySeal::Off => self.watch_or_try(now),
+            EarlySeal::On { until } if now >= until => EarlySeal::Looking {
+                ticks: 0,
+                before: self.last(WAITING_WRITERS_LOOK),
+            },
+            EarlySeal::Looking { ticks, before } if ticks + 1 < WAITING_WRITERS_LOOK => {
+                EarlySeal::Looking {
+                    ticks: ticks + 1,
+                    before,
                 }
             }
-            EarlySeal::On { until } if now >= until => EarlySeal::Looking { ticks: 0 },
-            EarlySeal::Looking { ticks } if ticks + 1 < WAITING_WRITERS_LOOK => {
-                EarlySeal::Looking { ticks: ticks + 1 }
-            }
-            EarlySeal::Looking { .. } => {
-                let look = WAITING_WRITERS_LOOK - WAITING_WRITERS_SETTLE;
-                if self.wait(look) {
+            EarlySeal::Looking { ticks, before } => {
+                let ticks = ticks + 1;
+                let looked = ticks - WAITING_WRITERS_SETTLE;
+                let look = self.last(looked);
+                let wait = self.wait(settled, looked, WAITING_WRITERS_KEEP);
+                if wait == Some(true) || before.faster_than(&look) {
                     self.hold = (self.hold * 2).min(MAX_WAITING_WRITERS_HOLD);
                     EarlySeal::On {
                         until: now + self.hold,
                     }
+                } else if wait.is_none() && ticks < MAX_WAITING_WRITERS_WINDOW {
+                    EarlySeal::Looking { ticks, before }
                 } else {
                     // The ticks before the look were measured with early
                     // sealing: the next decision must not count them.
-                    self.recent.drain(..self.recent.len() - look);
+                    self.recent.drain(..self.recent.len() - looked);
                     self.hold = WAITING_WRITERS_HOLD;
+                    self.try_after(now, WAITING_WRITERS_TRY_PERIOD, &look);
+                    EarlySeal::Off
+                }
+            }
+            EarlySeal::Trying { ticks, before } if ticks + 1 < WAITING_WRITERS_LOOK => {
+                EarlySeal::Trying {
+                    ticks: ticks + 1,
+                    before,
+                }
+            }
+            EarlySeal::Trying { before, .. } => {
+                if self.last(settled).faster_than(&before) {
+                    self.try_period = WAITING_WRITERS_TRY_PERIOD;
+                    EarlySeal::On {
+                        until: now + self.hold,
+                    }
+                } else {
+                    // Measured with early sealing.
+                    self.recent.clear();
+                    let period = (self.try_period * 2).min(MAX_WAITING_WRITERS_TRY_PERIOD);
+                    self.try_after(now, period, &before);
                     EarlySeal::Off
                 }
             }
@@ -1834,27 +1958,80 @@ impl WaitingWriters {
         METRIC_OBJECT_STORE_WAL_WRITERS_WAIT.set(self.seals_early() as i64);
     }
 
-    /// Whether, over the last `ticks` ticks, bytes arrived under half as
-    /// fast while sealed entries waited as while none did. False when either
-    /// took under a tenth of the time, which leaves nothing to compare.
-    fn wait(&self, ticks: usize) -> bool {
+    /// Without early sealing: on if watching shows waiting writers, a try
+    /// if one is due or the load has changed since the last.
+    fn watch_or_try(&mut self, now: Instant) -> EarlySeal {
+        let (least, most) = (WAITING_WRITERS_WINDOW, MAX_WAITING_WRITERS_WINDOW);
+        if self.wait(least, most, WAITING_WRITERS_START) == Some(true) {
+            return EarlySeal::On {
+                until: now + self.hold,
+            };
+        }
+        if self.recent.len() < WAITING_WRITERS_LOOK {
+            return EarlySeal::Off;
+        }
+        let before = self.last(WAITING_WRITERS_LOOK);
+        let rate = before.bytes_per_second();
+        let changed = self.tried_at.is_some_and(|tried_at| {
+            let chance = WAITING_WRITERS_CHANCE / (before.arrivals() as f64).sqrt();
+            (rate - tried_at).abs() > WAITING_WRITERS_JUMP.max(chance) * rate.max(tried_at)
+        });
+        if now < self.next_try && !(changed && now >= self.soonest_try) {
+            return EarlySeal::Off;
+        }
+        if changed {
+            self.try_period = WAITING_WRITERS_TRY_PERIOD;
+            self.soonest_try = now + WAITING_WRITERS_TRY_PERIOD;
+        }
+        EarlySeal::Trying { ticks: 0, before }
+    }
+
+    /// The next try comes `period` from `now`, or when the bytes a second
+    /// move away from those of `without`, which was measured without early
+    /// sealing.
+    fn try_after(&mut self, now: Instant, period: Duration, without: &WaitSpan) {
+        self.try_period = period;
+        self.next_try = now + period;
+        self.tried_at = Some(without.bytes_per_second());
+    }
+
+    /// The last `ticks` ticks together.
+    fn last(&self, ticks: usize) -> WaitSpan {
         let mut sum = WaitSpan::default();
         for span in self.recent.iter().rev().take(ticks) {
-            sum.waiting += span.waiting;
-            sum.waiting_bytes += span.waiting_bytes;
-            sum.idle += span.idle;
-            sum.idle_bytes += span.idle_bytes;
+            sum.add(span);
         }
-        let least = (sum.waiting + sum.idle) / 10;
-        if sum.waiting < least || sum.idle < least {
-            return false;
+        sum
+    }
+
+    /// Whether bytes arrived under `under` times as fast while sealed entries
+    /// waited as while none did, over the last `least` ticks or as many more,
+    /// up to `most`, as it takes to compare. Ticks compare once the time without
+    /// sealed entries is a tenth of them, and so many arrivals would have
+    /// come while entries waited that none is not chance. `None` if the last
+    /// `most` ticks do not compare.
+    fn wait(&self, least: usize, most: usize, under: f64) -> Option<bool> {
+        let mut sum = WaitSpan::default();
+        for (ticks, span) in self.recent.iter().rev().take(most).enumerate() {
+            sum.add(span);
+            let (waiting, idle) = (sum.waiting.as_secs_f64(), sum.idle.as_secs_f64());
+            if ticks + 1 >= least
+                && idle >= (waiting + idle) / 10.0
+                && sum.idle_arrivals as f64 * waiting >= WAITING_WRITERS_EVIDENCE * idle
+            {
+                return Some(
+                    sum.waiting_bytes as f64 * idle < under * sum.idle_bytes as f64 * waiting,
+                );
+            }
         }
-        2.0 * sum.waiting_bytes as f64 * sum.idle.as_secs_f64()
-            < sum.idle_bytes as f64 * sum.waiting.as_secs_f64()
+        None
     }
 
     fn seals_early(&self) -> bool {
-        matches!(self.early_seal, EarlySeal::On { .. })
+        matches!(
+            self.early_seal,
+            EarlySeal::On { .. } | EarlySeal::Trying { .. }
+        )
     }
 }
 
@@ -8114,7 +8291,7 @@ mod tests {
     }
 
     /// One tick of `writers` of which the first `idle_ms` are without sealed
-    /// entries.
+    /// entries, with ten arrivals in each part.
     fn split_tick(
         writers: &mut WaitingWriters,
         now: &mut Instant,
@@ -8122,11 +8299,32 @@ mod tests {
         idle: usize,
         waiting: usize,
     ) {
-        writers.appended(idle);
-        *now += Duration::from_millis(idle_ms);
-        writers.observe(*now, true);
-        writers.appended(waiting);
-        *now += Duration::from_millis(100 - idle_ms);
+        append_tick(writers, now, idle_ms, (10, idle), (10, waiting));
+    }
+
+    /// One tick of `writers` of which the first `idle_ms` are without sealed
+    /// entries, with the arrivals and their bytes in each part. The arrivals
+    /// are spread over the part and each is two appends at once, as of a
+    /// request to two regions.
+    fn append_tick(
+        writers: &mut WaitingWriters,
+        now: &mut Instant,
+        idle_ms: u64,
+        idle: (usize, usize),
+        waiting: (usize, usize),
+    ) {
+        let parts = [(idle_ms, idle, false), (100 - idle_ms, waiting, true)];
+        for (ms, (arrivals, bytes), waits) in parts {
+            writers.observe(*now, waits);
+            let end = *now + Duration::from_millis(ms);
+            for _ in 0..arrivals {
+                *now += Duration::from_millis(ms) / arrivals as u32;
+                writers.observe(*now, waits);
+                writers.appended(bytes / arrivals / 2);
+                writers.appended(bytes / arrivals / 2);
+            }
+            *now = end;
+        }
         writers.observe(*now, false);
         writers.tick(*now);
     }
@@ -8260,18 +8458,187 @@ mod tests {
     }
 
     #[test]
-    fn test_waiting_writers_need_both_kinds_of_time() {
+    fn test_waiting_writers_go_back_further_while_appends_are_few() {
+        // Sealed entries wait for 5 ms of a tick and nothing is appended
+        // meanwhile. 64 arrivals would have come in that time after 16 ticks
+        // with 80 arrivals a tick, after 61 with 20, after 1216 with one.
+        let early_ticks = |arrivals: usize, ticks: usize| {
+            let mut now = Instant::now();
+            let mut writers = WaitingWriters::new(now);
+            (1..=ticks)
+                .filter(|_| {
+                    append_tick(&mut writers, &mut now, 95, (arrivals, 2000), (0, 0));
+                    writers.seals_early()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec![WAITING_WRITERS_WINDOW], early_ticks(80, 20));
+        assert_eq!(vec![61], early_ticks(20, 61));
+        // Only the two tries, which change nothing, at the times they are due.
+        let tries: Vec<_> = (80..90).chain(250..260).collect();
+        assert_eq!(tries, early_ticks(1, 2 * MAX_WAITING_WRITERS_WINDOW));
+    }
+
+    #[test]
+    fn test_waiting_writers_look_for_longer_while_appends_are_few() {
+        // One writer that waits for each acknowledgement: a request a tick,
+        // two with early sealing, none of them while sealed entries wait.
         let mut now = Instant::now();
         let mut writers = WaitingWriters::new(now);
-        // Under a tenth of the time without sealed entries, or with them,
-        // is too little to take a rate from.
+        let (mut spans, mut ticks) = (vec![], 0);
+        for _ in 0..600 {
+            let early = writers.seals_early();
+            if early {
+                append_tick(&mut writers, &mut now, 12, (2, 2000), (0, 0));
+            } else {
+                append_tick(&mut writers, &mut now, 55, (1, 1000), (0, 0));
+            }
+            ticks += 1;
+            if writers.seals_early() != early {
+                spans.push(ticks);
+                ticks = 0;
+            }
+        }
+        // 64 arrivals would have come in the 45 ms a tick that entries wait
+        // after 79 ticks. A look goes on until its 17 arrivals tell that the
+        // bytes have halved, where 10 ticks would have ended early sealing.
+        assert_eq!(vec![79, 80, 19, 160, 19], spans);
+    }
+
+    /// `seconds` of ticks of writers whose appends pause for no
+    /// acknowledgement. Each tick they append `bytes`, in `arrivals`
+    /// arrivals, given whether batches seal early and the time since the
+    /// start. Returns when early sealing started and how long it lasted,
+    /// each time.
+    fn try_ticks(
+        writers: &mut WaitingWriters,
+        now: &mut Instant,
+        seconds: u64,
+        arrivals: usize,
+        bytes: impl Fn(bool, Duration) -> usize,
+    ) -> Vec<(Duration, Duration)> {
+        let (start, mut tries, mut on_at) = (*now, vec![], None);
+        while *now < start + Duration::from_secs(seconds) {
+            let half = (arrivals / 2, bytes(writers.seals_early(), *now - start) / 2);
+            append_tick(writers, now, 50, half, half);
+            match (writers.seals_early(), on_at) {
+                (true, None) => on_at = Some(*now),
+                (false, Some(at)) => {
+                    tries.push((at - start, *now - at));
+                    on_at = None;
+                }
+                _ => {}
+            }
+        }
+        tries
+    }
+
+    #[test]
+    fn test_waiting_writers_try_early_sealing_less_often_while_it_changes_nothing() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        let tries = try_ticks(&mut writers, &mut now, 200, 100, |_, _| 2_000_000);
+        let second = Duration::from_secs(1);
+        let starts: Vec<_> = tries.iter().map(|(start, _)| start.as_secs()).collect();
+        // Each try lasts a second; the next comes 8, 16, 32 and 64 s after.
+        assert_eq!(vec![8, 25, 58, 123, 188], starts);
+        assert!(tries.iter().all(|(_, lasted)| *lasted == second));
+    }
+
+    #[test]
+    fn test_waiting_writers_keep_early_sealing_that_brings_more_bytes() {
+        let more = |percent: usize| move |early, _| 20_000 * (100 + percent * early as usize);
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        // A fifth more bytes with early sealing: the try keeps it, and each
+        // look, which loses that fifth, keeps it for twice as long.
+        let tries = try_ticks(&mut writers, &mut now, 100, 100, more(20));
+        let seconds: Vec<_> = tries.iter().map(|(_, lasted)| lasted.as_secs()).collect();
+        assert_eq!(vec![9, 16, 32], seconds);
+        assert_eq!(Duration::from_secs(8), tries[0].0);
+        // A fifth more is within chance when it is taken from 160 arrivals.
+        let mut writers = WaitingWriters::new(now);
+        let tries = try_ticks(&mut writers, &mut now, 30, 20, more(20));
+        assert!(tries.iter().all(|(_, lasted)| lasted.as_secs() == 1));
+    }
+
+    #[test]
+    fn test_waiting_writers_try_again_when_the_load_changes() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        let tries = try_ticks(&mut writers, &mut now, 100, 100, |_, _| 2_000_000);
+        assert_eq!(3, tries.len());
+        // The next try is due 64 s after the last. Twice the bytes bring it
+        // forward to the second in which they are seen.
+        let tries = try_ticks(&mut writers, &mut now, 10, 100, |_, _| 4_000_000);
+        assert_eq!(1, tries.len());
+        assert!(tries[0].0 <= Duration::from_secs(2), "{:?}", tries[0].0);
+    }
+
+    #[test]
+    fn test_waiting_writers_try_for_a_changed_load_at_most_every_eight_seconds() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        // The load doubles or halves every 3 s.
+        let tries = try_ticks(&mut writers, &mut now, 60, 100, |_, at| {
+            2_000_000 << (at.as_secs() / 3 % 2)
+        });
+        let starts: Vec<_> = tries.iter().map(|(start, _)| start.as_secs()).collect();
+        // The try that is due after 8 s, then those for a changed load.
+        assert_eq!(vec![8, 10, 18, 27, 36, 45, 54], starts);
+    }
+
+    #[test]
+    fn test_waiting_writers_forget_a_try_that_changed_nothing() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        // Writers that send at times of their own, until the first try.
+        while !writers.seals_early() {
+            wait_tick(&mut writers, &mut now, 2000, 2000);
+        }
+        // As many bytes during the try, none of them while entries wait.
+        while writers.seals_early() {
+            wait_tick(&mut writers, &mut now, 4000, 0);
+        }
+        for _ in 0..2 * WAITING_WRITERS_WINDOW {
+            assert!(!writers.seals_early());
+            wait_tick(&mut writers, &mut now, 2000, 2000);
+        }
+    }
+
+    #[test]
+    fn test_waiting_writers_keep_early_sealing_on_less_than_starts_it() {
+        for (waiting, kept) in [(1400, true), (1900, false)] {
+            let mut now = Instant::now();
+            let mut writers = WaitingWriters::new(now);
+            // Bytes that come 0.7 or 0.95 times as fast while sealed entries
+            // wait do not start early sealing.
+            for _ in 0..2 * WAITING_WRITERS_WINDOW {
+                wait_tick(&mut writers, &mut now, 2000, waiting);
+                assert!(!writers.seals_early());
+            }
+            // Started by appends that stop, a look keeps it at 0.7 only.
+            while !writers.seals_early() {
+                wait_tick(&mut writers, &mut now, 2000, 0);
+            }
+            while writers.seals_early() {
+                wait_tick(&mut writers, &mut now, 2000, 0);
+            }
+            for _ in 0..WAITING_WRITERS_LOOK {
+                wait_tick(&mut writers, &mut now, 2000, waiting);
+            }
+            assert_eq!(kept, writers.seals_early());
+        }
+    }
+
+    #[test]
+    fn test_waiting_writers_need_time_without_sealed_entries() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        // Under a tenth of the time without sealed entries is too little to
+        // take a rate from.
         for _ in 0..2 * WAITING_WRITERS_WINDOW {
             split_tick(&mut writers, &mut now, 5, 1000, 1000);
-            assert!(!writers.seals_early());
-        }
-        let mut writers = WaitingWriters::new(now);
-        for _ in 0..2 * WAITING_WRITERS_WINDOW {
-            split_tick(&mut writers, &mut now, 95, 2000, 0);
             assert!(!writers.seals_early());
         }
         let mut writers = WaitingWriters::new(now);
