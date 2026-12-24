@@ -1730,19 +1730,20 @@ const EARLY_SEAL_LAG: usize = 2;
 /// brought bytes, which each of its ticks counts for at most in the capped
 /// count. Large requests a few in a row count as that many ticks each.
 const EARLY_SEAL_LARGE: f64 = 4.0;
-/// A pair is won when its half with early sealing brought over this many
-/// times the bytes a second of its other half, by either count. Writers that
-/// wait for the WAL are counted at 1.3 times and more, writers held to a rate
-/// of their own at 1.1 at most.
+/// A count wins a pair when by it the half with early sealing brought over
+/// this many times the bytes a second of the other half. Writers that wait
+/// for the WAL are counted at 1.3 times and more, writers held to a rate of
+/// their own at 1.1 at most.
 const EARLY_SEAL_GAIN: f64 = 1.15;
-/// Pairs lost at which a test ends without early sealing.
+/// Pairs lost at which a count is out of a test.
 const EARLY_SEAL_LOSSES: u32 = 2;
-/// Pairs won at which a test starts early sealing. Writers that send no more
-/// when their entries are acknowledged sooner get there once in eight tests
-/// at most by one count, and once in seven by either in the worst stream
-/// tried.
+/// Pairs that a count has to win for a test to start early sealing. Writers
+/// that send no more when their entries are acknowledged sooner get there
+/// once in eight tests at most by one count, so once in four at most by
+/// either.
 const EARLY_SEAL_START_WINS: u32 = 3;
-/// Pairs won at which a test keeps early sealing on.
+/// Pairs that the count that started early sealing has to win for a test to
+/// keep it on.
 const EARLY_SEAL_KEEP_WINS: u32 = 1;
 /// How long early sealing lasts before it is tested again. A test that
 /// keeps it on doubles the time, up to [`MAX_EARLY_SEAL_HOLD`].
@@ -1805,7 +1806,7 @@ impl Half {
     /// late decides neither count. Large requests in a few ticks do not
     /// decide the capped one, which in turn misses bytes that early sealing
     /// brings in fewer and larger ticks.
-    fn bytes_per_second(&self) -> (f64, f64) {
+    fn bytes_per_second(&self) -> [f64; 2] {
         let seconds = |time: Duration| time.as_secs_f64().max(f64::MIN_POSITIVE);
         let mut rates = self.ticks.map(|(time, bytes)| bytes as f64 / seconds(time));
         rates.sort_by(f64::total_cmp);
@@ -1823,8 +1824,15 @@ impl Half {
                 capped += (bytes as f64).min(large * seconds(time));
             }
         }
-        (all_bytes / all_time, capped / all_time)
+        [all_bytes / all_time, capped / all_time]
     }
+}
+
+/// Pairs that one count of a test has won and lost.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    wins: u32,
+    losses: u32,
 }
 
 /// Pairs of halves of [`EARLY_SEAL_HALF`] ticks: one half seals early, the
@@ -1834,8 +1842,8 @@ impl Half {
 struct Test {
     /// Whether early sealing was on before the test.
     keeps: bool,
-    wins: u32,
-    losses: u32,
+    /// By the bytes as they came, and by the capped ones.
+    tallies: [Tally; 2],
     /// Whether the first half of this pair seals early.
     early_first: bool,
     /// Ticks of this pair so far.
@@ -1847,7 +1855,11 @@ struct Test {
 #[derive(Clone, Copy)]
 enum EarlySeal {
     Off,
-    On { until: Instant },
+    /// Started by the count `count` of [`Test::tallies`].
+    On {
+        until: Instant,
+        count: usize,
+    },
     Testing(Test),
 }
 
@@ -1860,16 +1872,21 @@ enum EarlySeal {
 /// [`EARLY_SEAL_LAG`] ticks late, so with the requests that it kept at the
 /// writers and that come once it ends. The pair is won when the half with
 /// early sealing brought over [`EARLY_SEAL_GAIN`] times the bytes a second of
-/// the other, as they came or with large ticks capped. Whatever the sizes
-/// and the timing of their requests, writers that send no more when their
-/// entries are acknowledged sooner win a pair by one count half the time at
-/// most, and as often bring that much more in the other half. Without early
-/// sealing a test comes every so often. It starts early sealing at
-/// [`EARLY_SEAL_START_WINS`] pairs won. It ends without when its first pair
-/// is not won, at [`EARLY_SEAL_LOSSES`] pairs lost, or at a pair not won
-/// where the bytes as they came were that much more without early sealing.
-/// With early sealing a test comes after a hold, and keeps it on at
-/// [`EARLY_SEAL_KEEP_WINS`] pairs won before [`EARLY_SEAL_LOSSES`] lost.
+/// the other. That is counted twice, by the bytes as they came and with
+/// large ticks capped, and each count keeps a tally of its own: the first
+/// takes bytes that early sealing brings in fewer and larger ticks, the
+/// second is not decided by large requests that fall in one half. Whatever
+/// the sizes and the timing of their requests, writers that send no more
+/// when their entries are acknowledged sooner win a pair by a count half the
+/// time at most, and as often bring that much more in the other half.
+/// Without early sealing a test comes every so often. It starts early
+/// sealing when a count has won [`EARLY_SEAL_START_WINS`] pairs. A count is
+/// out when it does not win the first pair, at [`EARLY_SEAL_LOSSES`] pairs
+/// lost, or at a pair that by it brought that much more without early
+/// sealing, and the test ends without early sealing when both are out. With
+/// early sealing a test comes after a hold, and keeps it on when the count
+/// that started it wins [`EARLY_SEAL_KEEP_WINS`] pairs before it loses
+/// [`EARLY_SEAL_LOSSES`].
 ///
 /// Watching: a writer that sends its next request once the last one is
 /// answered cannot append while its entries wait for their acknowledgement.
@@ -1953,7 +1970,14 @@ impl WaitingWriters {
         METRIC_OBJECT_STORE_WAL_IDLE_APPENDED_BYTES_TOTAL.inc_by(tick.idle_bytes);
         self.early_seal = match self.early_seal {
             EarlySeal::Off => self.watch(now, tick),
-            EarlySeal::On { until } if now >= until => Self::pair(true, 0, 0),
+            EarlySeal::On { until, count } if now >= until => {
+                let mut tallies = [Tally {
+                    wins: 0,
+                    losses: EARLY_SEAL_LOSSES,
+                }; 2];
+                tallies[count] = Tally::default();
+                Self::pair(true, tallies)
+            }
             EarlySeal::Testing(test) => self.test(now, test, tick),
             on => on,
         };
@@ -1979,14 +2003,13 @@ impl WaitingWriters {
             return EarlySeal::Off;
         }
         self.recent.clear();
-        Self::pair(false, 0, 0)
+        Self::pair(false, [Tally::default(); 2])
     }
 
-    fn pair(keeps: bool, wins: u32, losses: u32) -> EarlySeal {
+    fn pair(keeps: bool, tallies: [Tally; 2]) -> EarlySeal {
         EarlySeal::Testing(Test {
             keeps,
-            wins,
-            losses,
+            tallies,
             early_first: rand::random(),
             ticks: 0,
             early: Half::default(),
@@ -2008,31 +2031,43 @@ impl WaitingWriters {
         if test.ticks < 2 * EARLY_SEAL_HALF + EARLY_SEAL_LAG {
             return EarlySeal::Testing(test);
         }
-        let (early, early_capped) = test.early.bytes_per_second();
-        let (late, late_capped) = test.late.bytes_per_second();
-        if early > EARLY_SEAL_GAIN * late || early_capped > EARLY_SEAL_GAIN * late_capped {
-            test.wins += 1;
-        } else if !test.keeps && (test.wins == 0 || late > EARLY_SEAL_GAIN * early) {
-            // No more from the first pair on, or bytes that come and go for
-            // another reason than the sealing.
-            test.losses = EARLY_SEAL_LOSSES;
-        } else {
-            test.losses += 1;
+        let (early, late) = (test.early.bytes_per_second(), test.late.bytes_per_second());
+        for (count, tally) in test.tallies.iter_mut().enumerate() {
+            let (early, late) = (early[count], late[count]);
+            if tally.losses == EARLY_SEAL_LOSSES {
+                continue;
+            }
+            if early > EARLY_SEAL_GAIN * late {
+                tally.wins += 1;
+            } else if !test.keeps && (tally.wins == 0 || late > EARLY_SEAL_GAIN * early) {
+                // No more from the first pair on, or bytes that come and go
+                // for another reason than the sealing.
+                tally.losses = EARLY_SEAL_LOSSES;
+            } else {
+                tally.losses += 1;
+            }
         }
         let wins = if test.keeps {
             EARLY_SEAL_KEEP_WINS
         } else {
             EARLY_SEAL_START_WINS
         };
+        // The count that has its wins: the capped one if both, which large
+        // requests in one half of a later pair do not turn.
+        let won = test.tallies.iter().rposition(|tally| tally.wins == wins);
+        let lost = test
+            .tallies
+            .iter()
+            .all(|tally| tally.losses == EARLY_SEAL_LOSSES);
         // A pair without bytes tells nothing: the next test comes as soon.
         let empty = test.early.bytes() + test.late.bytes() == 0;
-        if empty || test.losses == EARLY_SEAL_LOSSES {
+        if empty || lost {
             if !empty && !test.keeps {
                 self.test_period = (self.test_period * 2).min(MAX_EARLY_SEAL_TEST_PERIOD);
             }
             self.next_test = now + self.test_period;
             EarlySeal::Off
-        } else if test.wins == wins {
+        } else if let Some(count) = won {
             self.hold = if test.keeps {
                 (self.hold * 2).min(MAX_EARLY_SEAL_HOLD)
             } else {
@@ -2041,9 +2076,10 @@ impl WaitingWriters {
             self.test_period = EARLY_SEAL_TEST_PERIOD;
             EarlySeal::On {
                 until: now + self.hold,
+                count,
             }
         } else {
-            Self::pair(test.keeps, test.wins, test.losses)
+            Self::pair(test.keeps, test.tallies)
         }
     }
 
@@ -8459,6 +8495,41 @@ mod tests {
         (at + PAIR - 1) % PAIR % EARLY_SEAL_HALF
     }
 
+    /// A tick, from its number in a test, of a pair that the bytes as they
+    /// came win, 1.32 times, and the capped ones lose, 1.09 times: with early
+    /// sealing six ticks of each half bring six times as much as the others,
+    /// and without it two bring over five times as much.
+    fn plain_tick(writers: &mut WaitingWriters, now: &mut Instant, at: usize) {
+        let bytes = match (writers.seals_early(), half_tick(at)) {
+            (false, 2 | 12) => 16000,
+            (false, _) => 3000,
+            (true, 5..11) => 12000,
+            (true, _) => 2000,
+        };
+        steady_tick(writers, now, bytes);
+    }
+
+    /// A tick of a pair that the capped bytes win, 1.37 times, and the bytes
+    /// as they came lose, 0.90 times: without early sealing four ticks of
+    /// each half bring ten times as much as the others, and with it two
+    /// bring over five times as much.
+    fn capped_tick(writers: &mut WaitingWriters, now: &mut Instant, at: usize) {
+        let bytes = match (writers.seals_early(), half_tick(at)) {
+            (true, 2 | 12) => 20000,
+            (true, _) => 3900,
+            (false, 5..9) => 20000,
+            (false, _) => 2000,
+        };
+        steady_tick(writers, now, bytes);
+    }
+
+    /// A tick of a pair that both counts win.
+    fn both_tick(writers: &mut WaitingWriters, now: &mut Instant, _: usize) {
+        waiting_tick(writers, now);
+    }
+
+    type Tick = fn(&mut WaitingWriters, &mut Instant, usize);
+
     #[test]
     fn test_waiting_writers_keep_early_sealing_longer_each_time_it_brings_more() {
         // The test that starts it, then 8 s of it, and twice as long after
@@ -8575,55 +8646,163 @@ mod tests {
     }
 
     #[test]
-    fn test_waiting_writers_end_a_test_that_would_start_at_a_pair_that_brings_more_without() {
+    fn test_waiting_writers_put_a_count_out_at_a_pair_that_brings_more_without() {
         // What a tick of the second pair brings with early sealing and
         // without, where six ticks of each half are `large`.
         type Bytes = fn(bool, bool) -> usize;
-        // Each with whether the test ends there. A pair lost does not end
-        // it: it takes two.
-        let pairs: [(Bytes, bool); 4] = [
-            // 1.185 times as many bytes without early sealing, which counts
-            // as over 1.15 times.
-            (|early, _| if early { 2000 } else { 2370 }, true),
-            // 1.175 times as many.
-            (|early, _| if early { 2000 } else { 2350 }, false),
-            // Without it six ticks bring six times as much as the others:
-            // 1.40 times as many bytes, and 1.09 times with ticks capped.
-            (
-                |early, large| match (early, large) {
-                    (true, _) => 3600,
-                    (false, true) => 12000,
-                    (false, false) => 2000,
-                },
-                true,
-            ),
-            // With it six ticks bring twelve times as much as the others:
-            // 1.83 times as many bytes without it with ticks capped, and
-            // 0.91 times as they came.
-            (
-                |early, large| match (early, large) {
-                    (false, _) => 4200,
-                    (true, true) => 12000,
-                    (true, false) => 1000,
-                },
-                false,
-            ),
-        ];
-        for (pair, (bytes, ends)) in pairs.into_iter().enumerate() {
-            let states = states(2 * PAIR + 161, |writers, now, at| {
-                if (PAIR + 1..2 * PAIR + 1).contains(&at) {
-                    let large = (5..11).contains(&half_tick(at));
-                    steady_tick(writers, now, bytes(writers.seals_early(), large));
+        // 1.40 times as many bytes without early sealing as they came, and
+        // 1.09 times capped: without it six ticks bring six times as much as
+        // the others.
+        let plain_out: Bytes = |early, large| match (early, large) {
+            (true, _) => 3600,
+            (false, true) => 12000,
+            (false, false) => 2000,
+        };
+        // 1.83 times as many without it capped, and 0.91 times as they came:
+        // with it six ticks bring twelve times as much as the others.
+        let capped_out: Bytes = |early, large| match (early, large) {
+            (false, _) => 4200,
+            (true, true) => 12000,
+            (true, false) => 1000,
+        };
+        // Whichever half comes first, so several times.
+        for _ in 0..8 {
+            // Each with whether the test ends there. A pair that both counts
+            // lose does not end it, and neither does one count out: the other
+            // goes on and has its three pairs a pair later.
+            let pairs: [(Bytes, bool); 4] = [
+                // 1.185 times as many bytes without early sealing, which both
+                // count as over 1.15 times.
+                (|early, _| if early { 2000 } else { 2370 }, true),
+                // 1.175 times as many.
+                (|early, _| if early { 2000 } else { 2350 }, false),
+                (plain_out, false),
+                (capped_out, false),
+            ];
+            for (pair, (bytes, ends)) in pairs.into_iter().enumerate() {
+                let states = states(2 * PAIR + 161, |writers, now, at| {
+                    if (PAIR + 1..2 * PAIR + 1).contains(&at) {
+                        let large = (5..11).contains(&half_tick(at));
+                        steady_tick(writers, now, bytes(writers.seals_early(), large));
+                    } else {
+                        waiting_tick(writers, now);
+                    }
+                });
+                let expected = if ends {
+                    [("off", 1), ("starts", 2 * PAIR), ("off", 160)]
+                } else {
+                    [("off", 1), ("starts", START + PAIR), ("on", 76)]
+                };
+                assert_eq!(expected.as_slice(), states, "{pair}");
+            }
+            // The same at the third pair, after two pairs won.
+            let third = states(START + 161, |writers, now, at| {
+                if (2 * PAIR + 1..START + 1).contains(&at) {
+                    steady_tick(
+                        writers,
+                        now,
+                        if writers.seals_early() { 2000 } else { 2370 },
+                    );
                 } else {
                     waiting_tick(writers, now);
                 }
             });
-            let expected = if ends {
-                [("off", 1), ("starts", 2 * PAIR), ("off", 160)]
+            assert_eq!(
+                [("off", 1), ("starts", START), ("off", 160)].as_slice(),
+                third
+            );
+            // One count out at the second pair and the other at the third.
+            let apart = states(START + 161, |writers, now, at| {
+                let large = (5..11).contains(&half_tick(at));
+                match at.div_ceil(PAIR) {
+                    2 => steady_tick(writers, now, plain_out(writers.seals_early(), large)),
+                    3 => steady_tick(writers, now, capped_out(writers.seals_early(), large)),
+                    _ => waiting_tick(writers, now),
+                }
+            });
+            assert_eq!(
+                [("off", 1), ("starts", START), ("off", 160)].as_slice(),
+                apart
+            );
+            // A count that is out stays out. The pairs that it wins after are
+            // not counted, and the test ends once the other has lost two.
+            for (out, tick) in [(plain_out, plain_tick as Tick), (capped_out, capped_tick)] {
+                let states = states(START + 161, |writers, now, at| {
+                    let large = (5..11).contains(&half_tick(at));
+                    match at.div_ceil(PAIR) {
+                        1 => waiting_tick(writers, now),
+                        2 => steady_tick(writers, now, out(writers.seals_early(), large)),
+                        _ => tick(writers, now, at),
+                    }
+                });
+                assert_eq!(
+                    [("off", 1), ("starts", START), ("off", 160)].as_slice(),
+                    states
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_waiting_writers_tally_each_count_apart() {
+        let (plain, capped): (Tick, Tick) = (plain_tick, capped_tick);
+        // The pairs of a test, each by the count that wins it, and whether
+        // early sealing starts after the last.
+        let tests: [(&[Tick], bool); 6] = [
+            // The count that does not win the first pair is out.
+            (&[plain, plain, plain], true),
+            (&[capped, capped, capped], true),
+            // A pair that the other count wins is a pair lost.
+            (&[plain, capped, capped], false),
+            (&[capped, plain, plain], false),
+            (&[plain, capped, plain, plain], true),
+            (&[capped, plain, capped, capped], true),
+        ];
+        for (test, (pairs, starts)) in tests.into_iter().enumerate() {
+            let states = states(pairs.len() * PAIR + 2, |writers, now, at| {
+                // The first test starts at the second tick.
+                match at.checked_sub(1).and_then(|tick| pairs.get(tick / PAIR)) {
+                    Some(tick) => tick(writers, now, at),
+                    None => waiting_tick(writers, now),
+                }
+            });
+            let last = if starts { "on" } else { "off" };
+            let expected = [("off", 1), ("starts", pairs.len() * PAIR), (last, 1)];
+            assert_eq!(expected.as_slice(), states, "{test}");
+        }
+    }
+
+    #[test]
+    fn test_waiting_writers_keep_early_sealing_by_the_count_that_started_it() {
+        let (plain, capped, both): (Tick, Tick, Tick) = (plain_tick, capped_tick, both_tick);
+        // The test that keeps early sealing starts at this tick.
+        let keeps = START + 81;
+        // The count that wins the pairs of the test that starts early
+        // sealing, the count that wins those of the test that keeps it, and
+        // whether that one keeps it: the capped count where both started it.
+        for (test, (start, keep, kept)) in [
+            (plain, plain, true),
+            (plain, capped, false),
+            (capped, capped, true),
+            (capped, plain, false),
+            (both, capped, true),
+            (both, plain, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let states = states(keeps + 2 * PAIR + 1, |writers, now, at| match at {
+                1..=START => start(writers, now, at),
+                at if at >= keeps => keep(writers, now, at - keeps + 1),
+                _ => waiting_tick(writers, now),
+            });
+            let mut expected = vec![("off", 1), ("starts", START), ("on", 80)];
+            expected.extend(if kept {
+                [("keeps", PAIR), ("on", PAIR + 1)]
             } else {
-                [("off", 1), ("starts", START + PAIR), ("on", 76)]
-            };
-            assert_eq!(expected.as_slice(), states, "{pair}");
+                [("keeps", 2 * PAIR), ("off", 1)]
+            });
+            assert_eq!(expected, states, "{test}");
         }
     }
 
@@ -8633,18 +8812,32 @@ mod tests {
         // as the others, which bring a third of a tick without it: 1.47
         // times the bytes, and 0.72 times with each tick counted for four
         // times the middle one at most.
-        let states = states(START + 2, |writers, now, at| {
+        let dense: Tick = |writers, now, at| {
             let bytes = match (writers.seals_early(), half_tick(at)) {
                 (false, _) => 3000,
                 (true, 5..11) => 12000,
                 (true, _) => 1000,
             };
             steady_tick(writers, now, bytes);
-        });
-        assert_eq!(
-            [("off", 1), ("starts", START), ("on", 1)].as_slice(),
-            states
-        );
+        };
+        // The same where bytes come in five ticks of twenty. With early
+        // sealing three bring 1000 bytes and two 50000, without it each
+        // brings 8000: 1.66 times the bytes, and 0.22 times capped.
+        let sparse: Tick = |writers, now, at| {
+            let bytes = match (half_tick(at), writers.seals_early()) {
+                (4 | 8 | 12, true) => 1000,
+                (6 | 14, true) => 50000,
+                (4 | 6 | 8 | 12 | 14, false) => 8000,
+                _ => 0,
+            };
+            steady_tick(writers, now, bytes);
+        };
+        for tick in [dense, sparse] {
+            assert_eq!(
+                [("off", 1), ("starts", START), ("on", 1)].as_slice(),
+                states(START + 2, tick)
+            );
+        }
     }
 
     #[test]
@@ -8666,6 +8859,26 @@ mod tests {
                 &[("off", 1), ("starts", PAIR), ("off", 1)]
             };
             assert_eq!(expected, states, "{bytes}");
+        }
+        // The same by each count alone, after a first pair that only it
+        // wins.
+        for (count, first) in [plain_tick as Tick, capped_tick].into_iter().enumerate() {
+            for (bytes, won) in [(2350, false), (2370, true)] {
+                let states = states(START + 2, |writers, now, at| {
+                    if at <= PAIR {
+                        first(writers, now, at);
+                    } else {
+                        steady_tick(
+                            writers,
+                            now,
+                            if writers.seals_early() { bytes } else { 2000 },
+                        );
+                    }
+                });
+                let last = if won { "on" } else { "off" };
+                let expected = [("off", 1), ("starts", START), (last, 1)];
+                assert_eq!(expected.as_slice(), states, "{count} {bytes}");
+            }
         }
     }
 
@@ -9124,6 +9337,41 @@ mod tests {
     }
 
     #[test]
+    fn test_waiting_writers_count_the_append_that_ends_a_silence_for_its_half() {
+        // Early sealing is on for 64 s, the test that keeps it is five ticks
+        // old and nothing was appended in all that time. Then two ticks of
+        // the first half of the pair bring 4000 bytes each and two of the
+        // second 2000. With the larger tick of each half left out, the first
+        // half brings twice as much only if its first append counts.
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        for _ in 0..START + 3 * PAIR + 561 {
+            waiting_tick(&mut writers, &mut now);
+        }
+        for _ in 0..645 {
+            steady_tick(&mut writers, &mut now, 0);
+        }
+        let early_first = writers.seals_early();
+        for tick in 5..PAIR {
+            let bytes = match tick {
+                5 | 6 => 4000,
+                25 | 26 => 2000,
+                _ => 0,
+            };
+            split_tick(&mut writers, &mut now, 50, bytes, 0);
+        }
+        // The pair is won where the first half is the one with early
+        // sealing, and lost where it is the other.
+        let kept = matches!(writers.early_seal, EarlySeal::On { .. });
+        assert_eq!(early_first, kept);
+        let again = matches!(
+            writers.early_seal,
+            EarlySeal::Testing(Test { keeps: true, .. })
+        );
+        assert_eq!(!early_first, again);
+    }
+
+    #[test]
     fn test_waiting_writers_test_sooner_while_bytes_come_slower_with_sealed_entries() {
         // Under 0.85 times as fast the next test comes after a quarter of
         // the time, and never sooner than after 8 s. Entries wait for half
@@ -9268,8 +9516,10 @@ mod tests {
         inspect_actor(&store, |a| {
             a.writers.early_seal = EarlySeal::Testing(Test {
                 keeps: false,
-                wins: EARLY_SEAL_START_WINS - 1,
-                losses: 0,
+                tallies: [Tally {
+                    wins: EARLY_SEAL_START_WINS - 1,
+                    losses: 0,
+                }; 2],
                 early_first: true,
                 ticks: 0,
                 early: Half::default(),
@@ -9311,6 +9561,7 @@ mod tests {
             assert_eq!(None, a.durable_seal_at());
             a.writers.early_seal = EarlySeal::On {
                 until: Instant::now() + Duration::from_secs(60),
+                count: 0,
             };
             (
                 a.open_batch.first_admitted_at().unwrap(),
