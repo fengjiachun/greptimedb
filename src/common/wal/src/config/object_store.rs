@@ -85,10 +85,11 @@ pub struct ObjectStoreWalConfig {
     #[serde(with = "humantime_serde", skip_serializing_if = "Option::is_none")]
     pub durable_batch_wait: Option<Duration>,
     /// Whether [`durable_batch_wait`](Self::durable_batch_wait) applies only
-    /// while the writers are seen to wait for the WAL: while sealed entries
-    /// wait for their acknowledgement, fewer bytes a second are appended than
-    /// while none do. At other times batches seal by size and by
-    /// `flush_interval` alone. Defaults to false.
+    /// while it raises the throughput, which is while the writers wait for
+    /// the WAL: every so often batches seal early for a second, and keep
+    /// doing so when that brought more bytes a second than the time around
+    /// it. At other times batches seal by size and by `flush_interval`
+    /// alone. Defaults to false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub durable_batch_wait_adaptive: bool,
     /// Optional budget of objects a second for sealing durable batches early:
