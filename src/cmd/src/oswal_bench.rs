@@ -25,7 +25,10 @@
 //! is how a `D` server seals batches early, `none`, a `durable_batch_wait` such as `6250us` (the
 //! default), `a` and a wait such as `a6250us` for that wait with `durable_batch_wait_adaptive`, or
 //! `o` and a `durable_max_objects_per_second` such as `o160`; `q<N>` sends N requests
-//! a second over the connections of all clients, whether or not earlier ones are answered.
+//! a second over the connections of all clients, whether or not earlier ones are answered;
+//! `c<N>` holds the clients to N requests a second between them: a client sends its next request
+//! once the last is answered and the request is due, so they fall behind when the answers are
+//! slow; `k<from>-<to>`, with `c`, lifts that limit from second `from` to second `to`.
 
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
@@ -187,6 +190,10 @@ struct Run {
     early_seal: String,
     /// Requests a second of an open loop.
     rate: Option<u32>,
+    /// Requests a second the clients of a closed loop send at most between them.
+    pace: Option<u32>,
+    /// From when to when the pace does not apply.
+    peak: Option<(Duration, Duration)>,
 }
 
 struct Reply {
@@ -217,16 +224,29 @@ impl Run {
                 .map(|t| Duration::from_secs(t.parse().unwrap())),
             early_seal: "6250us".to_string(),
             rate: None,
+            pace: None,
+            peak: None,
         };
         for field in f.iter().skip(7) {
             assert!(run.sustain.is_some(), "{text}: {field} needs s<seconds>");
             match field.split_at(1) {
                 ("w", setting) if run.durable => run.early_seal = setting.to_string(),
                 ("q", rate) => run.rate = Some(rate.parse().unwrap()),
+                ("c", pace) => run.pace = Some(pace.parse().unwrap()),
+                ("k", peak) => {
+                    let (from, to) = peak.split_once('-').unwrap();
+                    let seconds = |t: &str| Duration::from_secs(t.parse().unwrap());
+                    run.peak = Some((seconds(from), seconds(to)));
+                }
                 _ => panic!("{text}: unknown field {field}"),
             }
         }
         assert_ne!(run.rate, Some(0));
+        assert!(run.pace.is_none() || run.rate.is_none(), "{text}: c or q");
+        assert!(
+            run.peak.is_none() || run.pace.is_some(),
+            "{text}: k needs c"
+        );
         run
     }
 
@@ -392,27 +412,14 @@ impl Run {
                 });
             }
         } else {
+            let pace = self.pace.map(|rate| Pace {
+                rate: rate as f64,
+                lifted: self.peak.unwrap_or_default(),
+                tickets: Arc::new(AtomicUsize::new(0)),
+            });
             for channel in channels {
-                let (request, next) = (request.clone(), next.clone());
-                tasks.spawn(async move {
-                    let mut grpc = tonic::client::Grpc::new(channel);
-                    let (mut replies, mut rejected) = (vec![], vec![]);
-                    while begun.elapsed() < time {
-                        let n = next.fetch_add(1, Ordering::Relaxed);
-                        let bytes = request(n);
-                        let start = begun.elapsed();
-                        let end = deliver(&mut grpc, n, bytes, begun, time, &mut rejected).await;
-                        let Some(end) = end else {
-                            break;
-                        };
-                        replies.push(Reply {
-                            frame: n,
-                            start,
-                            end,
-                        });
-                    }
-                    (replies, rejected)
-                });
+                let (request, next, pace) = (request.clone(), next.clone(), pace.clone());
+                tasks.spawn(closed_loop(channel, request, next, pace, begun, time));
             }
         }
         while let Some(done) = tasks.join_next().await {
@@ -449,6 +456,9 @@ impl Run {
             "p50_ms": quantile(0.5), "p99_ms": quantile(0.99),
             "load_cpu_s": load_cpu, "drained_cpu_s": drained_cpu,
         });
+        if let Some(pace) = self.pace {
+            out["paced_rps"] = pace.into();
+        }
         if let Some(rate) = self.rate {
             out["offered_rps"] = rate.into();
             out["sent"] = sent.into();
@@ -837,6 +847,60 @@ async fn load(frames: Arc<Vec<Bytes>>, clients: usize, may_fail: bool) -> (Vec<R
     (replies, failed, seconds)
 }
 
+/// A limit on the requests a second that the clients of a closed loop send between them.
+#[derive(Clone)]
+struct Pace {
+    rate: f64,
+    /// From when to when the limit does not apply.
+    lifted: (Duration, Duration),
+    /// Requests sent under the limit: number `k` is due `k / rate` seconds after the start.
+    tickets: Arc<AtomicUsize>,
+}
+
+/// One client that sends its next request once the last is answered, and with `pace` not before
+/// the request is due, until `time` after `begun`.
+async fn closed_loop(
+    channel: tonic::transport::Channel,
+    request: impl Fn(usize) -> Bytes + Send + 'static,
+    next: Arc<AtomicUsize>,
+    pace: Option<Pace>,
+    begun: Instant,
+    time: Duration,
+) -> (Vec<Reply>, Vec<u64>) {
+    let mut grpc = tonic::client::Grpc::new(channel);
+    let (mut replies, mut rejected) = (vec![], vec![]);
+    while begun.elapsed() < time {
+        let now = begun.elapsed();
+        if let Some(pace) = &pace
+            && !(pace.lifted.0 <= now && now < pace.lifted.1)
+        {
+            // What was due while the limit was lifted is not owed afterwards.
+            if now >= pace.lifted.1 {
+                let passed = (pace.lifted.1.as_secs_f64() * pace.rate) as usize;
+                pace.tickets.fetch_max(passed, Ordering::Relaxed);
+            }
+            let ticket = pace.tickets.fetch_add(1, Ordering::Relaxed);
+            let due = Duration::from_secs_f64(ticket as f64 / pace.rate);
+            if due >= time {
+                break;
+            }
+            tokio::time::sleep_until((begun + due).into()).await;
+        }
+        let n = next.fetch_add(1, Ordering::Relaxed);
+        let bytes = request(n);
+        let start = begun.elapsed();
+        let Some(end) = deliver(&mut grpc, n, bytes, begun, time, &mut rejected).await else {
+            break;
+        };
+        replies.push(Reply {
+            frame: n,
+            start,
+            end,
+        });
+    }
+    (replies, rejected)
+}
+
 /// Sends request `n` of a sustained run and returns when it was answered. A request that is refused
 /// past the end is given up, it wrote nothing.
 async fn deliver(
@@ -930,8 +994,12 @@ async fn metrics() -> String {
         .join("\n")
 }
 
-/// Stalled requests and write buffer MiB, twice a second.
-async fn sample(go: Arc<AtomicBool>) -> Vec<[i64; 3]> {
+/// Twice a second: stalled requests, write buffer MiB, then what the object store WAL has
+/// counted so far: whether it finds its writers waiting (it seals early on that only with
+/// `durable_batch_wait_adaptive`), microseconds and appended bytes with sealed entries waiting
+/// for an acknowledgement, the same two without, and objects created. A scrape that failed
+/// leaves zeros.
+async fn sample(go: Arc<AtomicBool>) -> Vec<[i64; 9]> {
     let (begun, mut out) = (Instant::now(), vec![]);
     while go.load(Ordering::Relaxed) {
         let text = metrics().await;
@@ -945,6 +1013,12 @@ async fn sample(go: Arc<AtomicBool>) -> Vec<[i64; 3]> {
             begun.elapsed().as_millis() as i64,
             sum("greptime_mito_write_stalling_count") as i64,
             (sum("greptime_mito_write_buffer_bytes") / 1048576.0) as i64,
+            sum("greptime_logstore_object_store_wal_writers_wait") as i64,
+            (sum("greptime_logstore_object_store_wal_waiting_seconds_total") * 1e6) as i64,
+            sum("greptime_logstore_object_store_wal_waiting_appended_bytes_total") as i64,
+            (sum("greptime_logstore_object_store_wal_idle_seconds_total") * 1e6) as i64,
+            sum("greptime_logstore_object_store_wal_idle_appended_bytes_total") as i64,
+            sum("greptime_logstore_object_store_wal_created_objects_total") as i64,
         ]);
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

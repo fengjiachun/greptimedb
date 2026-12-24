@@ -76,6 +76,8 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 fn main() -> Result<()> {
     use snafu::ResultExt;
 
+    #[cfg(unix)]
+    cmd::oswal_bench::hook();
     let cli = Command::parse();
     let daemon_options = maybe_daemonize(&cli)?;
 
