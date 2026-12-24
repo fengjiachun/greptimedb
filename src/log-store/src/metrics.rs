@@ -419,11 +419,12 @@ object_store_wal_metrics! {
         "object store logstore bytes appended while no sealed entry waited for acknowledgement total",
     )
     .unwrap();
-    /// Whether the object store logstore sees its writers wait for it, which
-    /// is when `durable_batch_wait_adaptive` seals batches early.
-    pub static ref METRIC_OBJECT_STORE_WAL_WRITERS_WAIT: IntGauge = register_int_gauge!(
-        "greptime_logstore_object_store_wal_writers_wait",
-        "whether the writers of the object store logstore are seen to wait for it",
+    /// Whether the object store logstore seals batches early under
+    /// `durable_batch_wait_adaptive`: 0 it does not, 1 it does, and 2 and 3
+    /// the same within a test of whether that raises the throughput.
+    pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_early_seal",
+        "whether the object store logstore seals batches early: 0 no, 1 yes, 2 and 3 the same within a test",
     )
     .unwrap();
     /// Counter of appends rejected before admission, including releases

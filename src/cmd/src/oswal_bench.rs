@@ -995,8 +995,8 @@ async fn metrics() -> String {
 }
 
 /// Twice a second: stalled requests, write buffer MiB, then what the object store WAL has
-/// counted so far: whether it finds its writers waiting (it seals early on that only with
-/// `durable_batch_wait_adaptive`), microseconds and appended bytes with sealed entries waiting
+/// counted so far: whether it seals early under `durable_batch_wait_adaptive` (0 no, 1 yes, 2 and
+/// 3 the same within a test), microseconds and appended bytes with sealed entries waiting
 /// for an acknowledgement, the same two without, and objects created. A scrape that failed
 /// leaves zeros.
 async fn sample(go: Arc<AtomicBool>) -> Vec<[i64; 9]> {
@@ -1013,7 +1013,7 @@ async fn sample(go: Arc<AtomicBool>) -> Vec<[i64; 9]> {
             begun.elapsed().as_millis() as i64,
             sum("greptime_mito_write_stalling_count") as i64,
             (sum("greptime_mito_write_buffer_bytes") / 1048576.0) as i64,
-            sum("greptime_logstore_object_store_wal_writers_wait") as i64,
+            sum("greptime_logstore_object_store_wal_early_seal") as i64,
             (sum("greptime_logstore_object_store_wal_waiting_seconds_total") * 1e6) as i64,
             sum("greptime_logstore_object_store_wal_waiting_appended_bytes_total") as i64,
             (sum("greptime_logstore_object_store_wal_idle_seconds_total") * 1e6) as i64,
