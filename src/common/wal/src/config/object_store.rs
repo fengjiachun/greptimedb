@@ -86,10 +86,10 @@ pub struct ObjectStoreWalConfig {
     pub durable_batch_wait: Option<Duration>,
     /// Whether [`durable_batch_wait`](Self::durable_batch_wait) applies only
     /// while it raises the throughput, which is while the writers wait for
-    /// the WAL: every so often batches seal early for a second and not for
-    /// the next, several times in an order drawn each time, and keep sealing
-    /// early when that brought more bytes a second. At other times batches
-    /// seal by size and by `flush_interval` alone. Defaults to false.
+    /// the WAL: every so often batches seal early for two seconds and not for
+    /// the next two, several times in an order drawn each time, and keep
+    /// sealing early when that brought more bytes a second. At other times
+    /// batches seal by size and by `flush_interval` alone. Defaults to false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub durable_batch_wait_adaptive: bool,
     /// Optional budget of objects a second for sealing durable batches early:

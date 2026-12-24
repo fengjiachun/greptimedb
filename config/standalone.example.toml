@@ -484,7 +484,7 @@ overwrite_entry_start_id = false
 #+ durable_batch_wait = "25ms"
 
 ## Whether `durable_batch_wait` applies only while it raises the throughput, which is while the writers wait for the WAL:
-## every so often batches seal early for a second and not for the next, several times in an order drawn each time,
+## every so often batches seal early for two seconds and not for the next two, several times in an order drawn each time,
 ## and keep sealing early when that brought more bytes per second.
 ## At other times batches seal by size and by `flush_interval` alone, which creates fewer objects. It needs `durable_batch_wait`.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
