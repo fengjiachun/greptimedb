@@ -334,6 +334,7 @@ max_batch_bytes = "4MB"
         assert_eq!(config.prefix, "wal");
         assert_eq!(config.flush_interval, Duration::from_millis(100));
         assert_eq!(config.durable_batch_wait, None);
+        assert!(!config.durable_batch_wait_adaptive);
         assert_eq!(config.durable_max_objects_per_second, None);
         let serialized = toml::to_string(config).unwrap();
         assert!(!serialized.contains("durable_batch_wait"));
@@ -356,6 +357,7 @@ max_batch_bytes = "4MB"
             prefix = "cluster-a/wal"
             flush_interval = "500ms"
             durable_batch_wait = "25ms"
+            durable_batch_wait_adaptive = true
             max_batch_bytes = "4MB"
             ack_mode = "enqueued"
             max_unpersisted_bytes = "32MB"
@@ -369,6 +371,7 @@ max_batch_bytes = "4MB"
             prefix: "cluster-a/wal".to_string(),
             flush_interval: Duration::from_millis(500),
             durable_batch_wait: Some(Duration::from_millis(25)),
+            durable_batch_wait_adaptive: true,
             durable_max_objects_per_second: None,
             max_batch_bytes: ReadableSize::mb(4),
             ack_mode: AckMode::Enqueued,
@@ -385,6 +388,7 @@ max_batch_bytes = "4MB"
         let table: toml::Table = toml::from_str(&serialized).unwrap();
         assert_eq!(table["ack_mode"].as_str(), Some("enqueued"));
         assert_eq!(table["durable_batch_wait"].as_str(), Some("25ms"));
+        assert_eq!(table["durable_batch_wait_adaptive"].as_bool(), Some(true));
         assert_eq!(table["max_unpersisted_bytes"].as_str(), Some("32MiB"));
         assert_eq!(table["max_unpersisted_age"].as_str(), Some("4s"));
         assert_eq!(table["accept_missing_history"].as_bool(), Some(true));

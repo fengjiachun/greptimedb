@@ -84,6 +84,13 @@ pub struct ObjectStoreWalConfig {
     /// may take the batch. The periodic and size triggers still apply.
     #[serde(with = "humantime_serde", skip_serializing_if = "Option::is_none")]
     pub durable_batch_wait: Option<Duration>,
+    /// Whether [`durable_batch_wait`](Self::durable_batch_wait) applies only
+    /// while the writers are seen to wait for the WAL: while sealed entries
+    /// wait for their acknowledgement, fewer bytes a second are appended than
+    /// while none do. At other times batches seal by size and by
+    /// `flush_interval` alone. Defaults to false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub durable_batch_wait_adaptive: bool,
     /// Optional budget of objects a second for sealing durable batches early:
     /// an idle upload slot takes the batch once this fraction of a second has
     /// passed since the last seal of entries. The periodic and size triggers
@@ -119,6 +126,7 @@ impl Default for ObjectStoreWalConfig {
             prefix: "wal".to_string(),
             flush_interval: Duration::from_millis(100),
             durable_batch_wait: None,
+            durable_batch_wait_adaptive: false,
             durable_max_objects_per_second: None,
             max_batch_bytes: ReadableSize::mb(8),
             ack_mode: AckMode::Durable,
@@ -166,6 +174,13 @@ impl ObjectStoreWalConfig {
                 field: "durable_batch_wait",
                 value: format!("{wait:?}"),
                 reason: "must be positive and shorter than flush_interval".to_string(),
+            });
+        }
+        if self.durable_batch_wait_adaptive && self.durable_batch_wait.is_none() {
+            return Err(InvalidSetting {
+                field: "durable_batch_wait_adaptive",
+                value: "true".to_string(),
+                reason: "needs durable_batch_wait".to_string(),
             });
         }
         if self.durable_max_objects_per_second == Some(0) {
@@ -289,6 +304,11 @@ mod tests {
         };
         assert_eq!(Ok(()), cfg.validate());
         let cfg = ObjectStoreWalConfig {
+            durable_batch_wait_adaptive: true,
+            ..cfg
+        };
+        assert_eq!(Ok(()), cfg.validate());
+        let cfg = ObjectStoreWalConfig {
             durable_max_objects_per_second: Some(160),
             ..Default::default()
         };
@@ -306,6 +326,13 @@ mod tests {
         assert_eq!(Ok(()), config.validate());
 
         let cases = [
+            (
+                ObjectStoreWalConfig {
+                    durable_batch_wait_adaptive: true,
+                    ..Default::default()
+                },
+                r#"durable_batch_wait_adaptive = "true": needs durable_batch_wait"#,
+            ),
             (
                 ObjectStoreWalConfig {
                     durable_max_objects_per_second: Some(0),

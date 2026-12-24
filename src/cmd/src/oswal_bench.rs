@@ -23,7 +23,8 @@
 //!
 //! `s<seconds>` in place of `kill_ms` loads for that long. Two fields may follow it: `w<setting>`
 //! is how a `D` server seals batches early, `none`, a `durable_batch_wait` such as `6250us` (the
-//! default) or `o` and a `durable_max_objects_per_second` such as `o160`; `q<N>` sends N requests
+//! default), `a` and a wait such as `a6250us` for that wait with `durable_batch_wait_adaptive`, or
+//! `o` and a `durable_max_objects_per_second` such as `o160`; `q<N>` sends N requests
 //! a second over the connections of all clients, whether or not earlier ones are answered.
 
 use std::collections::HashMap;
@@ -565,10 +566,14 @@ impl Server {
         if run.durable {
             set("WAL__PROVIDER", "experimental_object_store".into());
             set("WAL__ACK_MODE", "durable".into());
-            match run.early_seal.strip_prefix('o') {
-                Some(objects) => set("WAL__DURABLE_MAX_OBJECTS_PER_SECOND", objects.into()),
-                None if run.early_seal == "none" => {}
-                None => set("WAL__DURABLE_BATCH_WAIT", run.early_seal.clone()),
+            match run.early_seal.split_at(1) {
+                ("o", objects) => set("WAL__DURABLE_MAX_OBJECTS_PER_SECOND", objects.into()),
+                ("a", wait) => {
+                    set("WAL__DURABLE_BATCH_WAIT", wait.into());
+                    set("WAL__DURABLE_BATCH_WAIT_ADAPTIVE", "true".into());
+                }
+                _ if run.early_seal == "none" => {}
+                _ => set("WAL__DURABLE_BATCH_WAIT", run.early_seal.clone()),
             }
         } else {
             set("WAL__PROVIDER", "raft_engine".into());

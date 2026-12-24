@@ -483,6 +483,13 @@ overwrite_entry_start_id = false
 ## @toml2docs:none-default
 #+ durable_batch_wait = "25ms"
 
+## Whether `durable_batch_wait` applies only while the writers are seen to wait for the WAL:
+## while sealed entries wait for their acknowledgement, fewer bytes per second are appended than while none do.
+## At other times batches seal by size and by `flush_interval` alone, which creates fewer objects. It needs `durable_batch_wait`.
+## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
+## @toml2docs:none-default
+#+ durable_batch_wait_adaptive = true
+
 ## Optional budget of objects per second for sealing a durable batch early when an upload slot is free.
 ## An append after an idle period seals at once. Under load, an early seal starts at least `1s / durable_max_objects_per_second` after the last seal that carried entries.
 ## Omit it to disable early sealing. It must be greater than 0 and cannot be set together with `durable_batch_wait`.

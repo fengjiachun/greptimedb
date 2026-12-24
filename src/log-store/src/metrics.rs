@@ -391,6 +391,41 @@ object_store_wal_metrics! {
         "object store logstore bytes reserved for durable appends",
     )
     .unwrap();
+    /// Seconds during which sealed entries of the object store logstore
+    /// waited for their acknowledgement.
+    pub static ref METRIC_OBJECT_STORE_WAL_WAITING_SECONDS_TOTAL: Counter = register_counter!(
+        "greptime_logstore_object_store_wal_waiting_seconds_total",
+        "object store logstore seconds with sealed entries waiting for acknowledgement total",
+    )
+    .unwrap();
+    /// Bytes appended to the object store logstore while sealed entries
+    /// waited for their acknowledgement.
+    pub static ref METRIC_OBJECT_STORE_WAL_WAITING_APPENDED_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "greptime_logstore_object_store_wal_waiting_appended_bytes_total",
+        "object store logstore bytes appended while sealed entries waited for acknowledgement total",
+    )
+    .unwrap();
+    /// Seconds during which no sealed entry of the object store logstore
+    /// waited for its acknowledgement.
+    pub static ref METRIC_OBJECT_STORE_WAL_IDLE_SECONDS_TOTAL: Counter = register_counter!(
+        "greptime_logstore_object_store_wal_idle_seconds_total",
+        "object store logstore seconds without sealed entries waiting for acknowledgement total",
+    )
+    .unwrap();
+    /// Bytes appended to the object store logstore while no sealed entry
+    /// waited for its acknowledgement.
+    pub static ref METRIC_OBJECT_STORE_WAL_IDLE_APPENDED_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "greptime_logstore_object_store_wal_idle_appended_bytes_total",
+        "object store logstore bytes appended while no sealed entry waited for acknowledgement total",
+    )
+    .unwrap();
+    /// Whether the object store logstore sees its writers wait for it, which
+    /// is when `durable_batch_wait_adaptive` seals batches early.
+    pub static ref METRIC_OBJECT_STORE_WAL_WRITERS_WAIT: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_writers_wait",
+        "whether the writers of the object store logstore are seen to wait for it",
+    )
+    .unwrap();
     /// Counter of appends rejected before admission, including releases
     /// rejected while the object store refuses an enqueued backlog.
     pub static ref METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL: IntCounter = register_int_counter!(

@@ -58,6 +58,7 @@ use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL, METRIC_OBJECT_STORE_WAL_CREATED_OBJECTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT, METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL, METRIC_OBJECT_STORE_WAL_FAILING,
+    METRIC_OBJECT_STORE_WAL_IDLE_APPENDED_BYTES_TOTAL, METRIC_OBJECT_STORE_WAL_IDLE_SECONDS_TOTAL,
     METRIC_OBJECT_STORE_WAL_INDEXED_BYTES, METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS,
     METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
     METRIC_OBJECT_STORE_WAL_MISSING_HISTORY_ACCEPTED_TOTAL, METRIC_OBJECT_STORE_WAL_OBJECT_BYTES,
@@ -68,6 +69,8 @@ use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_SEAL_TO_DURABLE_SECONDS, METRIC_OBJECT_STORE_WAL_SEALED_BATCHES,
     METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL, METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS,
     METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL, METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES,
+    METRIC_OBJECT_STORE_WAL_WAITING_APPENDED_BYTES_TOTAL,
+    METRIC_OBJECT_STORE_WAL_WAITING_SECONDS_TOTAL, METRIC_OBJECT_STORE_WAL_WRITERS_WAIT,
     init_object_store_wal_metrics,
 };
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequence_floor};
@@ -501,6 +504,8 @@ impl ObjectStoreLogStore {
             failed_deletes: HashSet::new(),
             flush_interval: config.flush_interval,
             durable_batch_wait: config.durable_batch_wait,
+            durable_batch_wait_adaptive: config.durable_batch_wait_adaptive,
+            writers: WaitingWriters::new(Instant::now()),
             durable_max_objects_per_second: config.durable_max_objects_per_second,
             entries_sealed_at: None,
             #[cfg(any(test, feature = "testing"))]
@@ -1696,6 +1701,161 @@ struct Unencoded {
 
 /// A sealed batch that holds its object sequence and waits to be encoded,
 /// created, indexed and acknowledged.
+/// Ticks of the flush interval over which [`WaitingWriters`] compares its
+/// two rates.
+const WAITING_WRITERS_WINDOW: usize = 20;
+/// Ticks without early sealing after which [`WaitingWriters`] decides again.
+const WAITING_WRITERS_LOOK: usize = 10;
+/// Ticks at the start of a look that are left out, because they still show
+/// the effect of early sealing.
+const WAITING_WRITERS_SETTLE: usize = 2;
+/// How long early sealing lasts before the first look. A look that confirms
+/// it doubles the time, up to [`MAX_WAITING_WRITERS_HOLD`].
+const WAITING_WRITERS_HOLD: Duration = Duration::from_secs(8);
+const MAX_WAITING_WRITERS_HOLD: Duration = Duration::from_secs(64);
+
+/// Time passed and bytes appended, apart for the time sealed entries waited
+/// for their acknowledgement and the time none did.
+#[derive(Clone, Copy, Default)]
+struct WaitSpan {
+    waiting: Duration,
+    waiting_bytes: u64,
+    idle: Duration,
+    idle_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+enum EarlySeal {
+    Off,
+    On {
+        until: Instant,
+    },
+    /// Off to measure again, for this many ticks so far.
+    Looking {
+        ticks: usize,
+    },
+}
+
+/// Tells whether the writers wait for the WAL, which is when sealing a batch
+/// early raises their throughput.
+///
+/// A writer that sends its next request once the last one is answered
+/// cannot append while its entries wait for their acknowledgement. Writers
+/// that send at times of their own still do. So the bytes a second appended
+/// while sealed entries wait are set against the bytes a second appended
+/// while none do, over the last [`WAITING_WRITERS_WINDOW`] ticks: under half
+/// means the writers wait. With early sealing entries wait most of the time
+/// and the two rates no longer tell, so it is switched off every so often
+/// for [`WAITING_WRITERS_LOOK`] ticks to measure again.
+struct WaitingWriters {
+    /// Start of the time not counted yet.
+    since: Instant,
+    /// Whether sealed entries have waited since then.
+    waiting: bool,
+    tick: WaitSpan,
+    recent: VecDeque<WaitSpan>,
+    early_seal: EarlySeal,
+    hold: Duration,
+}
+
+impl WaitingWriters {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            waiting: false,
+            tick: WaitSpan::default(),
+            recent: VecDeque::with_capacity(WAITING_WRITERS_WINDOW),
+            early_seal: EarlySeal::Off,
+            hold: WAITING_WRITERS_HOLD,
+        }
+    }
+
+    /// Counts the time up to `now`, and notes whether sealed entries wait
+    /// from now on.
+    fn observe(&mut self, now: Instant, waiting: bool) {
+        let elapsed = now.saturating_duration_since(self.since);
+        if self.waiting {
+            self.tick.waiting += elapsed;
+        } else {
+            self.tick.idle += elapsed;
+        }
+        self.since = now;
+        self.waiting = waiting;
+    }
+
+    fn appended(&mut self, bytes: usize) {
+        if self.waiting {
+            self.tick.waiting_bytes += bytes as u64;
+        } else {
+            self.tick.idle_bytes += bytes as u64;
+        }
+    }
+
+    /// Closes a tick and decides whether batches seal early during the next.
+    fn tick(&mut self, now: Instant) {
+        self.observe(now, self.waiting);
+        let tick = std::mem::take(&mut self.tick);
+        METRIC_OBJECT_STORE_WAL_WAITING_SECONDS_TOTAL.inc_by(tick.waiting.as_secs_f64());
+        METRIC_OBJECT_STORE_WAL_WAITING_APPENDED_BYTES_TOTAL.inc_by(tick.waiting_bytes);
+        METRIC_OBJECT_STORE_WAL_IDLE_SECONDS_TOTAL.inc_by(tick.idle.as_secs_f64());
+        METRIC_OBJECT_STORE_WAL_IDLE_APPENDED_BYTES_TOTAL.inc_by(tick.idle_bytes);
+        if self.recent.len() == WAITING_WRITERS_WINDOW {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(tick);
+        self.early_seal = match self.early_seal {
+            EarlySeal::Off
+                if self.recent.len() == WAITING_WRITERS_WINDOW
+                    && self.wait(WAITING_WRITERS_WINDOW) =>
+            {
+                EarlySeal::On {
+                    until: now + self.hold,
+                }
+            }
+            EarlySeal::On { until } if now >= until => EarlySeal::Looking { ticks: 0 },
+            EarlySeal::Looking { ticks } if ticks + 1 < WAITING_WRITERS_LOOK => {
+                EarlySeal::Looking { ticks: ticks + 1 }
+            }
+            EarlySeal::Looking { .. } => {
+                if self.wait(WAITING_WRITERS_LOOK - WAITING_WRITERS_SETTLE) {
+                    self.hold = (self.hold * 2).min(MAX_WAITING_WRITERS_HOLD);
+                    EarlySeal::On {
+                        until: now + self.hold,
+                    }
+                } else {
+                    self.hold = WAITING_WRITERS_HOLD;
+                    EarlySeal::Off
+                }
+            }
+            unchanged => unchanged,
+        };
+        METRIC_OBJECT_STORE_WAL_WRITERS_WAIT.set(self.seals_early() as i64);
+    }
+
+    /// Whether, over the last `ticks` ticks, bytes arrived under half as
+    /// fast while sealed entries waited as while none did. False when either
+    /// took under a tenth of the time, which leaves nothing to compare.
+    fn wait(&self, ticks: usize) -> bool {
+        let mut sum = WaitSpan::default();
+        for span in self.recent.iter().rev().take(ticks) {
+            sum.waiting += span.waiting;
+            sum.waiting_bytes += span.waiting_bytes;
+            sum.idle += span.idle;
+            sum.idle_bytes += span.idle_bytes;
+        }
+        let least = (sum.waiting + sum.idle) / 10;
+        if sum.waiting < least || sum.idle < least {
+            return false;
+        }
+        2.0 * sum.waiting_bytes as f64 * sum.idle.as_secs_f64()
+            < sum.idle_bytes as f64 * sum.waiting.as_secs_f64()
+    }
+
+    fn seals_early(&self) -> bool {
+        matches!(self.early_seal, EarlySeal::On { .. })
+    }
+}
+
 struct SealedBatch {
     object_seq: u64,
     reclaim_boundary: u64,
@@ -1961,6 +2121,10 @@ struct Actor {
     failed_deletes: HashSet<u64>,
     flush_interval: Duration,
     durable_batch_wait: Option<Duration>,
+    /// Whether `durable_batch_wait` applies only while `writers` sees the
+    /// writers wait.
+    durable_batch_wait_adaptive: bool,
+    writers: WaitingWriters,
     durable_max_objects_per_second: Option<u32>,
     /// When a batch with entries was last sealed.
     entries_sealed_at: Option<Instant>,
@@ -1993,6 +2157,7 @@ impl Actor {
                     self.flush_open_batch();
                 }
                 _ = interval.tick() => {
+                    self.writers.tick(Instant::now());
                     if !self.io_allowed() {
                         self.expire_io_permission();
                     } else {
@@ -2062,6 +2227,10 @@ impl Actor {
                     None => return,
                 },
             }
+            self.writers.observe(
+                Instant::now(),
+                self.sealed.iter().any(|batch| !batch.waiters.is_empty()),
+            );
             if self.finish_stop() {
                 return;
             }
@@ -2087,6 +2256,9 @@ impl Actor {
                 .entries_sealed_at
                 .map(|sealed_at| sealed_at + Duration::from_secs(1) / objects);
             return Some(next_at.map_or(admitted_at, |at| at.max(admitted_at)));
+        }
+        if self.durable_batch_wait_adaptive && !self.writers.seals_early() {
+            return None;
         }
         admitted_at.checked_add(self.durable_batch_wait?)
     }
@@ -2205,6 +2377,7 @@ impl Actor {
             );
             return;
         }
+        let bytes_before = self.open_batch.estimated_bytes();
         let last_entry_ids = match self.open_batch.admit(object_seq, entries) {
             Ok(last_entry_ids) => last_entry_ids,
             // Nothing was admitted: the append alone runs past the position
@@ -2214,6 +2387,8 @@ impl Actor {
                 return;
             }
         };
+        self.writers
+            .appended(self.open_batch.estimated_bytes() - bytes_before);
         for (region_id, entry_id) in &last_entry_ids {
             self.issued_entry_ids
                 .entry(*region_id)
@@ -7923,6 +8098,127 @@ mod tests {
         }
     }
 
+    /// One tick of `writers`: the first half without sealed entries, the
+    /// second with them, and the bytes appended in each half.
+    fn wait_tick(writers: &mut WaitingWriters, now: &mut Instant, idle: usize, waiting: usize) {
+        let half = Duration::from_millis(50);
+        writers.appended(idle);
+        *now += half;
+        writers.observe(*now, true);
+        writers.appended(waiting);
+        *now += half;
+        writers.observe(*now, false);
+        writers.tick(*now);
+    }
+
+    #[test]
+    fn test_waiting_writers_seal_early_while_appends_stop_for_acknowledgements() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        // Writers that send at times of their own append as much while
+        // entries wait as while none do.
+        for _ in 0..2 * WAITING_WRITERS_WINDOW {
+            wait_tick(&mut writers, &mut now, 1000, 1000);
+            assert!(!writers.seals_early());
+        }
+        // Writers that wait for their acknowledgements append nothing
+        // meanwhile.
+        let mut ticks = 0;
+        while !writers.seals_early() {
+            wait_tick(&mut writers, &mut now, 2000, 0);
+            ticks += 1;
+            assert!(ticks <= WAITING_WRITERS_WINDOW);
+        }
+        // Early sealing lasts for the hold, stops for a look, and comes back
+        // for twice as long when the look confirms it.
+        let on_at = now;
+        while writers.seals_early() {
+            wait_tick(&mut writers, &mut now, 2000, 0);
+        }
+        assert_eq!(WAITING_WRITERS_HOLD, now - on_at);
+        for _ in 0..WAITING_WRITERS_LOOK {
+            assert!(!writers.seals_early());
+            wait_tick(&mut writers, &mut now, 2000, 0);
+        }
+        // Then the writers send at times of their own again.
+        let on_at = now;
+        while writers.seals_early() {
+            wait_tick(&mut writers, &mut now, 1000, 1000);
+        }
+        assert_eq!(2 * WAITING_WRITERS_HOLD, now - on_at);
+        for _ in 0..WAITING_WRITERS_LOOK + 2 * WAITING_WRITERS_WINDOW {
+            wait_tick(&mut writers, &mut now, 1000, 1000);
+            assert!(!writers.seals_early());
+        }
+        assert_eq!(WAITING_WRITERS_HOLD, writers.hold);
+    }
+
+    #[test]
+    fn test_waiting_writers_need_both_kinds_of_time() {
+        let mut now = Instant::now();
+        let mut writers = WaitingWriters::new(now);
+        // A server that is the bottleneck always has sealed entries waiting:
+        // there is no time without them to compare with.
+        writers.observe(now, true);
+        for _ in 0..2 * WAITING_WRITERS_WINDOW {
+            now += Duration::from_millis(100);
+            writers.tick(now);
+            assert!(!writers.seals_early());
+        }
+        // Nothing appended at all.
+        let mut writers = WaitingWriters::new(now);
+        for _ in 0..2 * WAITING_WRITERS_WINDOW {
+            wait_tick(&mut writers, &mut now, 0, 0);
+            assert!(!writers.seals_early());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_adaptive_durable_batch_wait_applies_while_writers_wait() {
+        let _serialized = SERIALIZED.lock().await;
+        let cfg = serde_json::from_value(serde_json::json!({
+            "flush_interval": "60s",
+            "durable_batch_wait": "7s",
+            "durable_batch_wait_adaptive": true,
+        }))
+        .unwrap();
+        let store = open(memory_store(), &cfg).await;
+        store.hold_creates();
+        // No sealed entry waits when the first append comes.
+        let first = submit(&store, region(1), "a1").await;
+        store.wait_for_admitted_appends(1).await.unwrap();
+        inspect_actor(&store, |a| {
+            assert!(a.writers.tick.idle_bytes > 0);
+            assert_eq!(0, a.writers.tick.waiting_bytes);
+            assert_eq!(None, a.durable_seal_at());
+            a.flush_open_batch();
+        })
+        .await;
+        store.wait_for_parked_creates(1).await.unwrap();
+        // The second comes while the first waits for its acknowledgement.
+        let second = submit(&store, region(1), "a2").await;
+        store.wait_for_admitted_appends(2).await.unwrap();
+        let (admitted, deadline) = inspect_actor(&store, |a| {
+            assert!(a.writers.tick.waiting_bytes > 0);
+            assert_eq!(None, a.durable_seal_at());
+            a.writers.early_seal = EarlySeal::On {
+                until: Instant::now() + Duration::from_secs(60),
+            };
+            (
+                a.open_batch.first_admitted_at().unwrap(),
+                a.durable_seal_at(),
+            )
+        })
+        .await;
+        assert_eq!(Some(admitted + Duration::from_secs(7)), deadline);
+
+        store.release_creates();
+        store.seal_open_batch().await.unwrap();
+        timeout(WAIT, first).await.unwrap().unwrap();
+        timeout(WAIT, second).await.unwrap().unwrap();
+        store.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_max_append_bytes_follows_the_batch_size_up_to_a_cap() {
         let _serialized = SERIALIZED.lock().await;
@@ -9606,6 +9902,11 @@ mod tests {
             "greptime_logstore_object_store_wal_stalled_append_seconds",
             "greptime_logstore_object_store_wal_io_permission_unavailable",
             "greptime_logstore_object_store_wal_failing",
+            "greptime_logstore_object_store_wal_waiting_seconds_total",
+            "greptime_logstore_object_store_wal_waiting_appended_bytes_total",
+            "greptime_logstore_object_store_wal_idle_seconds_total",
+            "greptime_logstore_object_store_wal_idle_appended_bytes_total",
+            "greptime_logstore_object_store_wal_writers_wait",
         ]);
         assert_eq!(OBJECT_STORE_WAL_METRIC_COUNT, expected.len());
         let exported: BTreeSet<_> = abandoned
