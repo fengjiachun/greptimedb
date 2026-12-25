@@ -249,9 +249,9 @@ impl TimePartitions {
     ///
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
-        if let Some(bulk_schema) = &self.bulk_schema {
-            let part = self.convert_mutations(slice::from_ref(kvs), bulk_schema)?;
-            return self.write_bulk_inner(part);
+        if self.uses_bulk_parts() {
+            let part = self.convert_mutations(slice::from_ref(kvs))?;
+            return self.write_converted(part);
         }
 
         // Get all parts.
@@ -281,12 +281,17 @@ impl TimePartitions {
         self.write_multi_parts(kvs, &parts)
     }
 
-    /// Converts mutations into one bulk part.
-    fn convert_mutations(
-        &self,
-        mutations: &[KeyValues],
-        bulk_schema: &SchemaRef,
-    ) -> Result<BulkPart> {
+    /// Returns whether the memtables store rows as bulk parts, so that
+    /// [Self::convert_mutations] can build them.
+    pub(crate) fn uses_bulk_parts(&self) -> bool {
+        self.bulk_schema.is_some()
+    }
+
+    /// Converts mutations into one bulk part without reading or changing any partition. See
+    /// [Self::uses_bulk_parts].
+    pub(crate) fn convert_mutations(&self, mutations: &[KeyValues]) -> Result<BulkPart> {
+        // Safety: Memtables that use bulk parts have a bulk schema.
+        let bulk_schema = self.bulk_schema.as_ref().unwrap();
         let mut converter = BulkPartConverter::new(
             &self.metadata,
             bulk_schema.clone(),
@@ -305,8 +310,7 @@ impl TimePartitions {
     pub(crate) fn can_share_parts(&self) -> bool {
         // JSON2 columns take their type from the rows, so each mutation needs its own part.
         let mut columns = self.metadata.column_metadatas.iter();
-        self.bulk_schema.is_some()
-            && !columns.any(|column| column.column_schema.data_type.is_json2())
+        self.uses_bulk_parts() && !columns.any(|column| column.column_schema.data_type.is_json2())
     }
 
     /// Returns the start of the time partition that all rows of the mutation belong to, or `None`
@@ -323,10 +327,8 @@ impl TimePartitions {
     /// Writes several mutations as one bulk part, see [Self::can_share_parts]. Returns `None` if
     /// they can't be converted together, and writes nothing then.
     pub(crate) fn write_shared(&self, mutations: &[KeyValues]) -> Option<Result<()>> {
-        // Safety: Mutations can only share a part if there is a bulk schema.
-        let bulk_schema = self.bulk_schema.as_ref().unwrap();
-        match self.convert_mutations(mutations, bulk_schema) {
-            Ok(part) => Some(self.write_bulk_inner(part)),
+        match self.convert_mutations(mutations) {
+            Ok(part) => Some(self.write_converted(part)),
             Err(err) => {
                 debug!(
                     "Failed to convert {} mutations of region {} together: {err:?}",
@@ -358,11 +360,11 @@ impl TimePartitions {
             part
         };
 
-        self.write_bulk_inner(part)
+        self.write_converted(part)
     }
 
     /// Writes a bulk part without converting.
-    fn write_bulk_inner(&self, part: BulkPart) -> Result<()> {
+    pub(crate) fn write_converted(&self, part: BulkPart) -> Result<()> {
         let time_type = self
             .metadata
             .time_index_column()
