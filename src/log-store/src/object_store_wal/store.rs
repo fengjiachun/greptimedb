@@ -1737,10 +1737,10 @@ const EARLY_SEAL_LARGE: f64 = 4.0;
 const EARLY_SEAL_GAIN: f64 = 1.15;
 /// Pairs lost at which a count is out of a test.
 const EARLY_SEAL_LOSSES: u32 = 2;
-/// Pairs that a count has to win for a test to start early sealing. Writers
-/// that send no more when their entries are acknowledged sooner get there
-/// once in eight tests at most by one count, so once in four at most by
-/// either.
+/// Pairs that a count has to win for a test to start early sealing. Where
+/// the order of the halves changes nothing that the ticks see, a count gets
+/// there with a chance of one in eight at most, so either does with one in
+/// four at most.
 const EARLY_SEAL_START_WINS: u32 = 3;
 /// Pairs that the count that started early sealing has to win for a test to
 /// keep it on.
@@ -1875,10 +1875,10 @@ enum EarlySeal {
 /// the other. That is counted twice, by the bytes as they came and with
 /// large ticks capped, and each count keeps a tally of its own: the first
 /// takes bytes that early sealing brings in fewer and larger ticks, the
-/// second is not decided by large requests that fall in one half. Whatever
-/// the sizes and the timing of their requests, writers that send no more
-/// when their entries are acknowledged sooner win a pair by a count half the
-/// time at most, and as often bring that much more in the other half.
+/// second is not decided by large requests that fall in one half. Where the
+/// order of the halves changes nothing that the ticks see, whatever the sizes
+/// and the timing of the requests, a count wins a pair with a chance of a
+/// half at most, and as likely brings that much more in the other half.
 /// Without early sealing a test comes every so often. It starts early
 /// sealing when a count has won [`EARLY_SEAL_START_WINS`] pairs. A count is
 /// out when it does not win the first pair, at [`EARLY_SEAL_LOSSES`] pairs
@@ -8523,6 +8523,32 @@ mod tests {
         steady_tick(writers, now, bytes);
     }
 
+    /// A tick of a pair that one count wins while by the other the half
+    /// without early sealing brings more. One half brings 3000 bytes in every
+    /// tick, the other 20000 in four ticks and 1000 in the others: 1.51 times
+    /// as many as they came, and 1.66 times fewer capped. With early sealing
+    /// in the `uneven` half the bytes as they came win.
+    fn against_tick(writers: &mut WaitingWriters, now: &mut Instant, at: usize, uneven: bool) {
+        let bytes = match (writers.seals_early() == uneven, half_tick(at)) {
+            (true, 5..9) => 20000,
+            (true, _) => 1000,
+            (false, _) => 3000,
+        };
+        steady_tick(writers, now, bytes);
+    }
+
+    /// A tick of a pair that the bytes as they came win while the capped ones
+    /// bring more without early sealing.
+    fn plain_against_tick(writers: &mut WaitingWriters, now: &mut Instant, at: usize) {
+        against_tick(writers, now, at, true);
+    }
+
+    /// A tick of a pair that the capped bytes win while the bytes as they came
+    /// bring more without early sealing.
+    fn capped_against_tick(writers: &mut WaitingWriters, now: &mut Instant, at: usize) {
+        against_tick(writers, now, at, false);
+    }
+
     /// A tick of a pair that both counts win.
     fn both_tick(writers: &mut WaitingWriters, now: &mut Instant, _: usize) {
         waiting_tick(writers, now);
@@ -8745,10 +8771,12 @@ mod tests {
 
     #[test]
     fn test_waiting_writers_tally_each_count_apart() {
-        let (plain, capped): (Tick, Tick) = (plain_tick, capped_tick);
+        let (plain, capped, both): (Tick, Tick, Tick) = (plain_tick, capped_tick, both_tick);
+        let (plain_against, capped_against): (Tick, Tick) =
+            (plain_against_tick, capped_against_tick);
         // The pairs of a test, each by the count that wins it, and whether
         // early sealing starts after the last.
-        let tests: [(&[Tick], bool); 6] = [
+        let tests: [(&[Tick], bool); 10] = [
             // The count that does not win the first pair is out.
             (&[plain, plain, plain], true),
             (&[capped, capped, capped], true),
@@ -8757,6 +8785,13 @@ mod tests {
             (&[capped, plain, plain], false),
             (&[plain, capped, plain, plain], true),
             (&[capped, plain, capped, capped], true),
+            // A count is out at a pair that brings more without early
+            // sealing by it, though the other count wins the pair and though
+            // it has won two. The other goes on with the pair it lost.
+            (&[both, plain, capped_against, capped], true),
+            (&[both, plain, capped_against, plain], false),
+            (&[both, capped, plain_against, plain], true),
+            (&[both, capped, plain_against, capped], false),
         ];
         for (test, (pairs, starts)) in tests.into_iter().enumerate() {
             let states = states(pairs.len() * PAIR + 2, |writers, now, at| {
@@ -8775,34 +8810,64 @@ mod tests {
     #[test]
     fn test_waiting_writers_keep_early_sealing_by_the_count_that_started_it() {
         let (plain, capped, both): (Tick, Tick, Tick) = (plain_tick, capped_tick, both_tick);
-        // The test that keeps early sealing starts at this tick.
-        let keeps = START + 81;
-        // The count that wins the pairs of the test that starts early
+        // A pair that neither count wins.
+        let level: Tick = |writers, now, _| steady_tick(writers, now, 2000);
+        // The count that wins each pair of the test that starts early
         // sealing, the count that wins those of the test that keeps it, and
-        // whether that one keeps it: the capped count where both started it.
-        for (test, (start, keep, kept)) in [
-            (plain, plain, true),
-            (plain, capped, false),
-            (capped, capped, true),
-            (capped, plain, false),
-            (both, capped, true),
-            (both, plain, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let states = states(keeps + 2 * PAIR + 1, |writers, now, at| match at {
-                1..=START => start(writers, now, at),
-                at if at >= keeps => keep(writers, now, at - keeps + 1),
-                _ => waiting_tick(writers, now),
+        // whether that one keeps it.
+        let tests: [(&[Tick], Tick, bool); 11] = [
+            (&[plain; 3], plain, true),
+            (&[plain; 3], capped, false),
+            (&[capped; 3], capped, true),
+            (&[capped; 3], plain, false),
+            // The capped count where both started it.
+            (&[both; 3], capped, true),
+            (&[both; 3], plain, false),
+            // And where both did with a pair lost.
+            (&[both, level, both, both], capped, true),
+            (&[both, level, both, both], plain, false),
+            // The count with three pairs won, not the one that won the last.
+            (&[plain, both, both], plain, true),
+            (&[plain, both, both], capped, false),
+            (&[capped, both, both], capped, true),
+        ];
+        for (test, (start, keep, kept)) in tests.into_iter().enumerate() {
+            // The test that keeps early sealing starts at this tick.
+            let keeps = start.len() * PAIR + 81;
+            let states = states(keeps + 2 * PAIR + 1, |writers, now, at| {
+                match at.checked_sub(1).and_then(|tick| start.get(tick / PAIR)) {
+                    Some(tick) => tick(writers, now, at),
+                    None if at >= keeps => keep(writers, now, at - keeps + 1),
+                    None => waiting_tick(writers, now),
+                }
             });
-            let mut expected = vec![("off", 1), ("starts", START), ("on", 80)];
+            let mut expected = vec![("off", 1), ("starts", start.len() * PAIR), ("on", 80)];
             expected.extend(if kept {
                 [("keeps", PAIR), ("on", PAIR + 1)]
             } else {
                 [("keeps", 2 * PAIR), ("off", 1)]
             });
             assert_eq!(expected, states, "{test}");
+        }
+        // The same count keeps it the next time.
+        let (keeps, again) = (START + 81, START + PAIR + 241);
+        for tick in [plain, capped] {
+            let states = states(again + PAIR + 1, |writers, now, at| match at {
+                1..=START => tick(writers, now, at),
+                at if (keeps..keeps + PAIR).contains(&at) => tick(writers, now, at - keeps + 1),
+                at if at >= again => tick(writers, now, at - again + 1),
+                _ => waiting_tick(writers, now),
+            });
+            let expected = [
+                ("off", 1),
+                ("starts", START),
+                ("on", 80),
+                ("keeps", PAIR),
+                ("on", 160),
+                ("keeps", PAIR),
+                ("on", 1),
+            ];
+            assert_eq!(expected.as_slice(), states);
         }
     }
 
@@ -9062,18 +9127,28 @@ mod tests {
     #[test]
     fn test_waiting_writers_end_a_test_at_the_second_pair_lost() {
         // The second pair of the test that starts early sealing brings no
-        // more, or the third, or both.
+        // more, or the third, or both. A tenth more without early sealing is
+        // a pair lost as well, and no more.
         let (second, third) = (PAIR + 1..2 * PAIR + 1, 2 * PAIR + 1..START + 1);
-        for lost in [&second, &third] {
+        for (lost, without) in [
+            (&second, 2000),
+            (&third, 2000),
+            (&second, 2200),
+            (&third, 2200),
+        ] {
             let states = states(START + PAIR + 81, |writers, now, at| {
                 if lost.contains(&at) {
-                    steady_tick(writers, now, 2000);
+                    steady_tick(
+                        writers,
+                        now,
+                        if writers.seals_early() { 2000 } else { without },
+                    );
                 } else {
                     waiting_tick(writers, now);
                 }
             });
             let expected = [("off", 1), ("starts", START + PAIR), ("on", 80)];
-            assert_eq!(expected.as_slice(), states);
+            assert_eq!(expected.as_slice(), states, "{without}");
         }
         let states = states(START + 162, |writers, now, at| {
             if second.contains(&at) || third.contains(&at) {
@@ -9180,6 +9255,24 @@ mod tests {
             ("starts", 1),
         ];
         assert_eq!(expected.as_slice(), none);
+        // A test that keeps early sealing ends at its first pair without
+        // bytes as well.
+        let keeps = START + 81;
+        let silent = states(keeps + PAIR + 1, |writers, now, at| {
+            if at >= keeps {
+                steady_tick(writers, now, 0);
+            } else {
+                waiting_tick(writers, now);
+            }
+        });
+        let ended = [
+            ("off", 1),
+            ("starts", START),
+            ("on", 80),
+            ("keeps", PAIR),
+            ("off", 1),
+        ];
+        assert_eq!(ended.as_slice(), silent);
         // Bytes that come in one tick of each half are bytes, though each
         // half leaves that tick out: the next test comes later each time.
         let expected = [
@@ -9195,6 +9288,17 @@ mod tests {
                 steady_tick(writers, now, if at % 20 == tick { 40000 } else { 0 });
             });
             assert_eq!(expected.as_slice(), one_tick, "{tick}");
+            // After a pair won they make a pair lost, not one that brings
+            // more without early sealing: the test goes on.
+            let second = states(START + PAIR + 2, |writers, now, at| {
+                if (PAIR + 1..2 * PAIR + 1).contains(&at) {
+                    steady_tick(writers, now, if at % 20 == tick { 40000 } else { 0 });
+                } else {
+                    waiting_tick(writers, now);
+                }
+            });
+            let goes_on = [("off", 1), ("starts", START + PAIR), ("on", 1)];
+            assert_eq!(goes_on.as_slice(), second, "{tick}");
         }
         // So are bytes that all count for one half. For the half without
         // early sealing: the next test comes later each time.
