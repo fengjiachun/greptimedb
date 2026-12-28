@@ -59,6 +59,7 @@ use crate::engine::object_store_wal_test::{
     count_rows, create_region, fence, new_log_store, scan_rows, sorted_lines, stored_entry_ids,
     wait_until, wal_config, wal_options,
 };
+use crate::engine::row_selector_test::scan_last_row;
 use crate::engine::staging_test::{enter_staging, first_file, submit_staging_edit};
 use crate::memtable::bulk::part::UNORDERED_PART_THRESHOLD;
 use crate::metrics::{WRITE_APPLY_BATCHES, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED};
@@ -69,7 +70,7 @@ use crate::region_write_ctx::test_hooks::{
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_delete_rows_for_key, build_rows, build_rows_for_key,
-    put_rows, reopen_region, rows_schema, sparse_metric_put,
+    flush_region, put_rows, reopen_region, rows_schema, sparse_metric_put,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -672,6 +673,58 @@ async fn test_small_writes_converted_together_keep_the_last_value() {
     reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
     let replayed = scan_rows(&engine, region_id).await;
     assert_eq!(expected, sorted_lines(&replayed));
+}
+
+/// A scan picks the last row of a file before the merge only if nothing may delete it. After a
+/// converted delete of that row it must return the older one.
+#[tokio::test]
+async fn test_last_row_after_a_converted_delete() {
+    for is_shared in [false, true] {
+        let mut env = TestEnv::with_prefix("pipeline-converted-delete").await;
+        let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let (_, schema) = create_region(&engine, region_id).await;
+        let region = engine.get_region(region_id).unwrap();
+        let rows = |key, start, end| rows_of(&schema, build_rows_for_key(key, start, end, start));
+        put_rows(&engine, region_id, rows("a", 1, 3)).await;
+        flush_region(&engine, region_id, None).await;
+
+        let mut keys = schema.clone();
+        keys.retain(|column| column.semantic_type != SemanticType::Field as i32);
+        let mut requests = vec![RegionRequest::Delete(RegionDeleteRequest {
+            rows: rows_of(&keys, build_delete_rows_for_key("a", 2, 3)),
+            hint: None,
+            partition_expr_version: None,
+        })];
+        let mut expected = vec!["| a     | 1.0     | 1970-01-01T00:00:01 |"];
+        if is_shared {
+            // The delete shares its part with two puts and enters a memtable that has rows.
+            put_rows(&engine, region_id, rows("b", 2, 3)).await;
+            requests.insert(0, put_request(rows("c", 2, 3), false));
+            requests.push(put_request(rows("d", 2, 3), false));
+            expected.extend([
+                "| b     | 2.0     | 1970-01-01T00:00:02 |",
+                "| c     | 2.0     | 1970-01-01T00:00:02 |",
+                "| d     | 2.0     | 1970-01-01T00:00:02 |",
+            ]);
+        }
+
+        log_store.hold_creates();
+        let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
+        let (writes, resume) = queue_round(&engine, region_id, requests).await;
+        resume.send(()).unwrap();
+        wait_conversion(&mut barrier).await;
+        barrier.release();
+        log_store.release_creates();
+        for write in writes {
+            assert_eq!(1, wait_answered(write).await);
+        }
+
+        let table = scan_last_row(&engine, region_id, Vec::new()).await;
+        let last_rows = table.lines().filter(|line| line.contains("1970"));
+        let last_rows = last_rows.collect::<Vec<_>>();
+        assert_eq!(expected, last_rows, "is_shared: {is_shared}");
+    }
 }
 
 /// The rows still go to the memtable, but the client must not take the write as done.
