@@ -199,7 +199,7 @@ impl KeyValue<'_> {
     /// Returns the timestamp, or `None` if the row has no column for it. A row with a pre-encoded
     /// primary key can lack one, as such rows are not checked against the region schema.
     pub fn try_timestamp(&self) -> Option<ValueRef<'_>> {
-        let index = self.helper.indices[self.helper.num_primary_key_column]?;
+        let (index, _) = self.helper.indices[self.helper.num_primary_key_column]?;
         let value = self.row.values.get(index)?;
         Some(decode_validated_value(value, &self.schema[index]))
     }
