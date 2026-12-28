@@ -74,8 +74,9 @@ use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequ
 use crate::object_store_wal::catalog::{ObjectCatalog, oldest_pinned_first};
 use crate::object_store_wal::early_seal::{self, EarlySealPolicy};
 use crate::object_store_wal::format::{
-    ChainLink, EncodedObject, FooterEntry, HEADER_LEN, Header, RELEASE_REGION_ID, Record, Release,
-    decode_header, decode_releases, decode_segment, encode_object, encode_releases, object_len,
+    ChainLink, EncodedObject, FooterEntry, FormatVersion, HEADER_LEN, Header, RELEASE_REGION_ID,
+    Record, Release, decode_header, decode_releases, decode_segment, encode_object,
+    encode_releases, object_len,
 };
 use crate::object_store_wal::index::{
     FetchedObject, FetchedObjects, ensure_vanished_below, fetch_footers, select_chain,
@@ -430,8 +431,19 @@ impl ObjectStoreLogStore {
         } else {
             reclaim_boundary
         };
-        let (start, moved_past) =
-            start_epoch(io.as_ref(), next_object_seq, tip, start_boundary).await?;
+        let format_version = if config.compress_segments {
+            FormatVersion::V2
+        } else {
+            FormatVersion::V1
+        };
+        let (start, moved_past) = start_epoch(
+            io.as_ref(),
+            format_version,
+            next_object_seq,
+            tip,
+            start_boundary,
+        )
+        .await?;
         let epoch = start.epoch;
         // The epoch identifies this instance in every object it writes.
         info!(
@@ -513,6 +525,7 @@ impl ObjectStoreLogStore {
                 .object_seq
                 .checked_add(1)
                 .filter(|next_object_seq| *next_object_seq < OBJECT_SEQ_LIMIT),
+            format_version,
             epoch,
             last_indexed: start,
             reclaim_boundary: writer_reclaim_boundary,
@@ -1793,6 +1806,9 @@ struct SealedBatch {
     object_seq: u64,
     reclaim_boundary: u64,
     bytes: Bytes,
+    /// Length of the object with its segments decoded, which the batch counts
+    /// for in the unpersisted backlog.
+    decoded_bytes: usize,
     footer: Vec<FooterEntry>,
     releases: Vec<Release>,
     first_admitted_at: Instant,
@@ -2005,6 +2021,8 @@ struct Actor {
     /// exhausted. The open batch assigns its entry ids from it. It is above
     /// every sealed batch and never moves back while the store runs.
     next_object_seq: Option<u64>,
+    /// Format version of the objects this instance writes.
+    format_version: FormatVersion,
     /// Epoch of this instance, carried by every object it writes.
     epoch: u64,
     /// The last indexed object, which is the start object until a batch is
@@ -2368,7 +2386,7 @@ impl Actor {
             + self
                 .sealed
                 .iter()
-                .map(|batch| batch.bytes.len())
+                .map(|batch| batch.decoded_bytes)
                 .sum::<usize>()
     }
 
@@ -2470,6 +2488,7 @@ impl Actor {
             policy.observe(Instant::now(), true);
         }
         let header = Header {
+            version: self.format_version,
             object_seq,
             epoch: self.epoch,
             prev: Some(
@@ -2520,9 +2539,15 @@ impl Actor {
             }
             self.retire_early_sealing();
         }
+        let saved_bytes = encoded
+            .footer
+            .iter()
+            .map(FooterEntry::saved_len)
+            .sum::<u64>();
         self.sealed.push_back(SealedBatch {
             object_seq,
             reclaim_boundary: self.reclaim_boundary,
+            decoded_bytes: encoded.bytes.len() + saved_bytes as usize,
             bytes: encoded.bytes,
             footer: encoded.footer,
             releases: records
@@ -4214,6 +4239,7 @@ fn finish_recovery(fetched: FetchedObjects) -> Result<Recovered> {
 /// object, so this open cannot claim the epoch even if the object is its own.
 async fn start_epoch(
     io: &dyn WalObjectIo,
+    version: FormatVersion,
     mut object_seq: u64,
     tip: Option<ChainLink>,
     reclaim_boundary: u64,
@@ -4228,6 +4254,7 @@ async fn start_epoch(
         );
         let epoch = object_seq + 1;
         let header = Header {
+            version,
             object_seq,
             epoch,
             prev: tip,
@@ -4311,7 +4338,7 @@ mod tests {
     use crate::object_store_wal::batch::{POSITION_LIMIT, entry_id};
     use crate::object_store_wal::format::{
         FOOTER_ENTRY_LEN, FixedTrailer, MIN_OBJECT_LEN, TRAILER_LEN, decode_footer, decode_object,
-        decode_trailer, footer_range,
+        decode_trailer, footer_range, refresh_stored_checksums,
     };
     use crate::object_store_wal::index::{
         MAX_KEPT_RELEASE_BYTES, RECOVERY_TAIL_WINDOW, fetch_footer, is_not_found,
@@ -5417,6 +5444,7 @@ mod tests {
             None => None,
         };
         Header {
+            version: FormatVersion::V1,
             object_seq,
             epoch: prev.as_ref().map_or(1, |prev| prev.epoch),
             prev: prev.map(|prev| ChainLink {
@@ -5443,6 +5471,7 @@ mod tests {
     async fn put_foreign(object_store: &ObjectStore, object_seq: u64, epoch: u64) {
         let io = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
         let header = Header {
+            version: FormatVersion::V1,
             object_seq,
             epoch,
             prev: None,
@@ -5468,9 +5497,14 @@ mod tests {
     }
 
     fn footer_of(bytes: &[u8]) -> (FixedTrailer, Vec<FooterEntry>) {
+        let version = decode_header(bytes).unwrap().version;
         let trailer = decode_trailer(&bytes[bytes.len() - TRAILER_LEN..]).unwrap();
-        let footer =
-            decode_footer(&bytes[footer_range(trailer, bytes.len()).unwrap()], trailer).unwrap();
+        let footer = decode_footer(
+            &bytes[footer_range(trailer, bytes.len()).unwrap()],
+            trailer,
+            version,
+        )
+        .unwrap();
         (trailer, footer)
     }
 
@@ -7353,6 +7387,73 @@ mod tests {
             METRIC_OBJECT_STORE_WAL_SKIPPED_SEGMENTS_TOTAL.get()
         );
         store.stop().await.unwrap();
+    }
+
+    /// The stored bytes of a compressed segment that differ from what was
+    /// written, and a block that is stored intact but decodes to other bytes,
+    /// are handled as any other damaged segment.
+    #[tokio::test]
+    async fn test_store_handles_a_damaged_compressed_segment_as_any_other() {
+        let _serialized = SERIALIZED.lock().await;
+        let object_store = memory_store();
+        let store = open(object_store.clone(), &eager()).await;
+        let (region_id, long) = (region(1), "a".repeat(10_000));
+        append(&store, region_id, &long).await.unwrap();
+        store.stop().await.unwrap();
+        let path = object_path(&object_store, 1);
+        let intact = object_store.read(&path).await.unwrap().to_vec();
+        let segment = footer_of(&intact).1.remove(0);
+        assert!(segment.saved_len() > 0);
+        let request = (1, segment.segment_offset, segment.segment_len);
+        // The last byte is a literal of the block, so the damaged block still
+        // decodes to the raw length.
+        let last = (segment.segment_offset + segment.segment_len - 1) as usize;
+        let mut damaged = intact.clone();
+        damaged[last] ^= 1;
+        let mut wrong_block = damaged.clone();
+        refresh_stored_checksums(&mut wrong_block);
+
+        for on_corrupted_segment in [CorruptedSegmentAction::Skip, CorruptedSegmentAction::Fail] {
+            let config = on_corruption(on_corrupted_segment, eager());
+            for (stored, reason) in [
+                (&damaged, format!("segment of region {region_id} checksum")),
+                (
+                    &wrong_block,
+                    format!("raw segment of region {region_id} checksum"),
+                ),
+            ] {
+                object_store.write(&path, stored.clone()).await.unwrap();
+                let (io, reads) = RecordingIo::over(object_store.clone());
+                let store = open_over(io, &config).await;
+                reads.lock().unwrap().clear();
+                let read = store.read(&provider(region_id), 0).await.unwrap();
+                let read = read.try_collect::<Vec<_>>().await;
+                assert_eq!(vec![request, request], range_reads_of(&reads, 1));
+                let holes = store.wal_holes(&provider(region_id)).unwrap();
+                if on_corrupted_segment == CorruptedSegmentAction::Skip {
+                    assert!(read.unwrap().iter().all(Vec::is_empty));
+                    assert_eq!(1, holes.len());
+                } else {
+                    assert_invalid_object(&read.unwrap_err(), &path, &reason);
+                    assert!(holes.is_empty());
+                }
+                store.stop().await.unwrap();
+            }
+
+            // Only the first download is damaged.
+            object_store.write(&path, intact.clone()).await.unwrap();
+            let (io, reads) = RecordingIo::over(object_store.clone());
+            let store = open_over(io.clone(), &config).await;
+            reads.lock().unwrap().clear();
+            io.damage_next_range_read.store(true, Ordering::Relaxed);
+            assert_eq!(
+                expected_entries(region_id, &[(id(1, 1), &long)]),
+                read_entries(&store, region_id, 0).await
+            );
+            assert_eq!(vec![request, request], range_reads_of(&reads, 1));
+            assert!(store.wal_holes(&provider(region_id)).unwrap().is_empty());
+            store.stop().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -10314,7 +10415,7 @@ mod tests {
         let region_id = region(1);
 
         // The acknowledged entry waits in the open batch.
-        let first = entry(&store, region_id, "a1");
+        let first = entry(&store, region_id, &"a1".repeat(10_000));
         let first_bytes = first.estimated_size() as i64;
         store.append_batch(vec![first]).await.unwrap();
         wait_for_queue(
@@ -10346,7 +10447,12 @@ mod tests {
         let backlog = queue_since(base);
         store.allow_creates();
         timeout(WAIT, seal).await.unwrap().unwrap().unwrap();
-        let sealed_bytes = store.io.get(1).await.unwrap().len() as i64;
+        // A sealed batch counts for the length of its object before compression.
+        let object = store.io.get(1).await.unwrap();
+        let (_, footer) = footer_of(&object);
+        let saved_bytes = footer[0].saved_len() as i64;
+        assert!(saved_bytes > 0);
+        let sealed_bytes = object.len() as i64 + saved_bytes;
         assert_eq!(
             QueueGauges {
                 creates_in_flight: 1,
@@ -10524,6 +10630,7 @@ mod tests {
 
     fn chain_header(object_seq: u64, epoch: u64, prev: Option<(u64, u64)>) -> Header {
         Header {
+            version: FormatVersion::V1,
             object_seq,
             epoch,
             prev: prev.map(|(object_seq, epoch)| ChainLink { object_seq, epoch }),
@@ -10887,6 +10994,7 @@ mod tests {
             };
             // A prefix without segments is reclaimed up to the start object.
             let header = Header {
+                version: FormatVersion::V2,
                 reclaim_boundary: start_seq,
                 ..chain_header(start_seq, epoch, tip)
             };
@@ -10936,6 +11044,7 @@ mod tests {
         // the sequence it claims, so it differs from the epoch of open B.
         let a = start_epoch(
             &io,
+            FormatVersion::V2,
             recovered.next_object_seq,
             recovered.tip,
             recovered.reclaim_boundary,
@@ -12219,6 +12328,141 @@ mod tests {
         let again = next_long_history_warning(&store, Some(warned_at)).await;
         assert!(again >= warned_at + FAILING_LOG_INTERVAL);
         store.stop().await.unwrap();
+    }
+
+    fn uncompressed(config: ObjectStoreWalConfig) -> ObjectStoreWalConfig {
+        ObjectStoreWalConfig {
+            compress_segments: false,
+            ..config
+        }
+    }
+
+    /// The sequence and the format version of every present object.
+    async fn format_versions(io: &dyn WalObjectIo) -> Vec<(u64, u8)> {
+        let mut versions = Vec::new();
+        for object_seq in object_seqs(io).await {
+            let bytes = io.get(object_seq).await.unwrap();
+            assert_eq!(0, bytes[8]);
+            versions.push((object_seq, bytes[9]));
+        }
+        versions
+    }
+
+    #[tokio::test]
+    async fn test_store_replays_a_chain_of_both_format_versions() {
+        let _serialized = SERIALIZED.lock().await;
+        let object_store = memory_store();
+        let region_id = region(1);
+        let data = |name: &str| name.repeat(10_000);
+        for (config, name) in [
+            (uncompressed(eager()), "a"),
+            (eager(), "b"),
+            (uncompressed(eager()), "c"),
+        ] {
+            let store = open(object_store.clone(), &config).await;
+            append(&store, region_id, &data(name)).await.unwrap();
+            store.stop().await.unwrap();
+        }
+
+        let entries = [
+            (id(1, 1), &*data("a")),
+            (id(3, 1), &*data("b")),
+            (id(5, 1), &*data("c")),
+        ];
+        // Either setting reads both versions, and so does the reader of
+        // another node.
+        for config in [eager(), uncompressed(eager())] {
+            let store = open(object_store.clone(), &config).await;
+            assert_eq!(
+                vec![(1, 1), (2, 2), (3, 2), (4, 1), (5, 1)],
+                format_versions(store.io.as_ref()).await[..5]
+            );
+            assert_eq!(
+                expected_entries(region_id, &entries),
+                read_entries(&store, region_id, 0).await
+            );
+            store.stop().await.unwrap();
+        }
+        let readers = ObjectStoreWalReaders::new(object_store);
+        let reader = readers
+            .reader(&NodeWalPrefix::try_new(PREFIX).unwrap())
+            .unwrap();
+        let read = reader
+            .read(region_id, 0, WalReadUpperBound::LastEntry(id(5, 1)))
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            expected_entries(region_id, &entries),
+            read.into_iter().flatten().collect::<Vec<_>>()
+        );
+    }
+
+    /// The steps of a downgrade to a version that reads format version 1
+    /// alone: stop writing version 2, flush, and wait for the collection.
+    #[tokio::test]
+    async fn test_store_without_compression_collects_every_version_2_object() {
+        let _serialized = SERIALIZED.lock().await;
+        let object_store = memory_store();
+        let (one, two) = (region(1), region(2));
+        let store = open(object_store.clone(), &eager()).await;
+        append(&store, one, &"a1".repeat(10_000)).await.unwrap();
+        append(&store, two, "b1").await.unwrap();
+        store.stop().await.unwrap();
+
+        let store = open(object_store, &uncompressed(eager())).await;
+        let io = store.io.clone();
+        append(&store, one, "a2").await.unwrap();
+        store.obsolete(&provider(one), one, id(4, 1)).await.unwrap();
+        append(&store, one, "a3").await.unwrap();
+        store.wait_for_garbage_collection().await;
+        // Region two is not flushed yet, so its object of version 2 stays.
+        assert_eq!(
+            vec![(2, 2), (3, 1), (4, 1), (5, 1)],
+            format_versions(io.as_ref()).await
+        );
+
+        store.obsolete(&provider(two), two, id(2, 1)).await.unwrap();
+        append(&store, one, "a4").await.unwrap();
+        store.wait_for_garbage_collection().await;
+        assert_eq!(vec![(5, 1), (6, 1)], format_versions(io.as_ref()).await);
+        assert_eq!(
+            expected_entries(one, &[(id(5, 1), "a3"), (id(6, 1), "a4")]),
+            read_entries(&store, one, 0).await
+        );
+        store.stop().await.unwrap();
+    }
+
+    /// An object of a format version the store does not know fails the open
+    /// wherever it lies, and stays: at the tip, off the chain and below the
+    /// reclaim boundary, where collection would delete it.
+    #[tokio::test]
+    async fn test_store_open_keeps_objects_of_an_unknown_format_version() {
+        let _serialized = SERIALIZED.lock().await;
+        for unknown_seq in 0..4 {
+            let object_store = memory_store();
+            let io = ObjectStoreIo::new(object_store.clone(), PREFIX).unwrap();
+            put_object_with_header(&io, chain_header(0, 1, None), &[]).await;
+            put_object_with_header(&io, chain_header(1, 1, Some((0, 1))), &[]).await;
+            put_object_with_header(&io, chain_header(2, 1, None), &[]).await;
+            let tip = Header {
+                reclaim_boundary: 1,
+                ..chain_header(3, 1, Some((1, 1)))
+            };
+            put_object_with_header(&io, tip, &[]).await;
+            let path = io.object_path(unknown_seq);
+            corrupt_object(&object_store, &path, |bytes| {
+                bytes[8..10].copy_from_slice(&3u16.to_be_bytes());
+                let checksum = crc32fast::hash(&bytes[..HEADER_LEN - 4]);
+                bytes[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&checksum.to_be_bytes());
+            })
+            .await;
+
+            assert_recovery_rejects(&object_store, &path, "unsupported format version 3").await;
+            assert_eq!(vec![0, 1, 2, 3], object_seqs(&io).await);
+        }
     }
 
     #[tokio::test]
@@ -14167,6 +14411,7 @@ mod tests {
         };
         put_records(&object_store, 0, &[entry_record, release_record(0, 2)]).await;
         let orphan = Header {
+            version: FormatVersion::V1,
             object_seq: 1,
             epoch: 1,
             prev: Some(ChainLink {
@@ -14785,6 +15030,7 @@ mod tests {
                         let io = &io;
                         async move {
                             let header = Header {
+                                version: FormatVersion::V1,
                                 object_seq,
                                 epoch: 1,
                                 prev: object_seq.checked_sub(1).map(|prev| ChainLink {
@@ -15085,6 +15331,13 @@ mod tests {
             sum as u64
         }
 
+        fn version_2(header: Header) -> Header {
+            Header {
+                version: FormatVersion::V2,
+                ..header
+            }
+        }
+
         /// The length of the object a batch of `entries` encodes into; the
         /// header and the entry ids have a fixed width, so any will do.
         fn object_bytes_of(entries: &[(RegionId, &str)]) -> u64 {
@@ -15101,7 +15354,7 @@ mod tests {
                     }
                 })
                 .collect::<Vec<_>>();
-            encode_object(chain_header(1, 1, None), &records)
+            encode_object(version_2(chain_header(1, 1, None)), &records)
                 .unwrap()
                 .bytes
                 .len() as u64
@@ -15115,7 +15368,7 @@ mod tests {
         /// The length of an object that holds one release record alone.
         fn release_object() -> u64 {
             let releases = BTreeMap::from([(region(1), 0)]);
-            encode_batch(chain_header(1, 1, None), Vec::new(), &releases)
+            encode_batch(version_2(chain_header(1, 1, None)), Vec::new(), &releases)
                 .unwrap()
                 .bytes
                 .len() as u64
@@ -16438,6 +16691,7 @@ mod tests {
                 segment_offset: HEADER_LEN as u64,
                 segment_len: 1,
                 segment_crc32: 0,
+                raw: None,
             };
             store
                 .catalog
@@ -16622,7 +16876,7 @@ mod tests {
         async fn start_object_meets_an_identical_object() {
             let object_store = memory_store();
             let fixtures = put_chain_start(&object_store).await;
-            let same = encode_object(chain_header(1, 2, Some((0, 1))), &[])
+            let same = encode_object(version_2(chain_header(1, 2, Some((0, 1)))), &[])
                 .unwrap()
                 .bytes;
             let before = Counters::sample();
@@ -17541,6 +17795,7 @@ mod tests {
             let (store, io, _parked, stalled, release) = stall_second_append(stalling()).await;
             assert_eq!(stalled_once(), Counters::since(before));
             let foreign = Header {
+                version: FormatVersion::V1,
                 object_seq: 1,
                 epoch: 1,
                 prev: None,

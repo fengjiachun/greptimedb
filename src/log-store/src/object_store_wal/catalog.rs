@@ -1212,6 +1212,7 @@ mod tests {
             segment_offset: min_entry_id.wrapping_mul(100),
             segment_len: 100,
             segment_crc32: min_entry_id as u32,
+            raw: None,
         }
     }
 
