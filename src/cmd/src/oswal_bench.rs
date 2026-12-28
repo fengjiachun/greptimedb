@@ -18,8 +18,9 @@
 //!
 //! A run is `wal:data:regions:batch:clients:rows[:kill_ms]`, such as
 //! `D:english:8:1000:256:1200000`; runs are separated by commas. `wal` is `R` (Raft Engine with
-//! `sync_write`) or `D` (object store, durable). With `kill_ms` the server is killed that long
-//! after the load starts, restarted, and every acknowledged request is looked up.
+//! `sync_write`), `D` (object store, durable) or `E` (object store, enqueued). With `kill_ms` the
+//! server is killed that long after the load starts, restarted, and every acknowledged request is
+//! looked up.
 
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
@@ -166,7 +167,7 @@ fn pin(variable: &str) {
 
 struct Run {
     text: String,
-    durable: bool,
+    wal: String,
     data: String,
     regions: usize,
     batch: usize,
@@ -187,10 +188,12 @@ impl Run {
     fn parse(text: &str) -> Self {
         let f: Vec<_> = text.split(':').collect();
         let n = |i: usize| f[i].parse::<usize>().unwrap();
-        assert!(["R", "D"].contains(&f[0]) && ["original", "english", "metric"].contains(&f[1]));
+        assert!(
+            ["R", "D", "E"].contains(&f[0]) && ["original", "english", "metric"].contains(&f[1])
+        );
         Run {
             text: text.to_string(),
-            durable: f[0] == "D",
+            wal: f[0].to_string(),
             data: f[1].to_string(),
             regions: n(2),
             batch: n(3),
@@ -296,7 +299,7 @@ impl Run {
         if let Some(wal) = wal_dir(index) {
             let _ = std::fs::remove_dir_all(wal);
         }
-        result["wal"] = if self.durable { "D" } else { "R" }.into();
+        result["wal"] = self.wal.as_str().into();
         result
     }
 
@@ -498,9 +501,14 @@ impl Server {
         set("STORAGE__DATA_HOME", home.display().to_string());
         set("MYSQL__ENABLE", "false".into());
         set("POSTGRES__ENABLE", "false".into());
-        if run.durable {
+        if run.wal != "R" {
             set("WAL__PROVIDER", "experimental_object_store".into());
-            set("WAL__ACK_MODE", "durable".into());
+            let ack_mode = if run.wal == "E" {
+                "enqueued"
+            } else {
+                "durable"
+            };
+            set("WAL__ACK_MODE", ack_mode.into());
         } else {
             set("WAL__PROVIDER", "raft_engine".into());
             set("WAL__SYNC_WRITE", "true".into());
