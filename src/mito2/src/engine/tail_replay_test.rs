@@ -100,7 +100,7 @@ const REMOTE_NODE_ID: u64 = 1;
 
 /// Records the tail replays of an engine, and holds their commits while asked to.
 #[derive(Default)]
-struct TailReplayListener {
+pub(crate) struct TailReplayListener {
     commits: AtomicUsize,
     /// Commit attempts numbered from it on wait until it changes; 0 holds none.
     held_from: AtomicUsize,
@@ -119,6 +119,8 @@ struct TailReplayListener {
     leader_lease_wait_ends: AtomicUsize,
     became_writable: AtomicUsize,
     backfill_saves: AtomicUsize,
+    /// Parks a catchup on the worker before it reopens its region from the latest manifest.
+    pub(crate) park_catchup_reopen: Gate,
     park_flush: Gate,
     park_deferred_work: Gate,
     park_rebuild_admitted: Gate,
@@ -164,6 +166,10 @@ impl EventListener for TailReplayListener {
 
     fn on_region_became_writable(&self, _region_id: RegionId) {
         self.became_writable.fetch_add(1, Ordering::Release);
+    }
+
+    async fn on_catchup_reopen_begin(&self, _region_id: RegionId) {
+        self.park_catchup_reopen.pass().await;
     }
 
     async fn on_flush_begin(&self, _: RegionId) {
@@ -218,7 +224,7 @@ impl EventListener for TailReplayListener {
 }
 
 impl TailReplayListener {
-    fn hold_from(&self, attempt: usize) {
+    pub(crate) fn hold_from(&self, attempt: usize) {
         self.held_from.store(attempt, Ordering::Relaxed);
     }
 
@@ -230,15 +236,15 @@ impl TailReplayListener {
         self.discard_releases.load(Ordering::Relaxed)
     }
 
-    fn commit_ends(&self) -> usize {
+    pub(crate) fn commit_ends(&self) -> usize {
         self.commit_ends.load(Ordering::Relaxed)
     }
 
-    fn commits(&self) -> usize {
+    pub(crate) fn commits(&self) -> usize {
         self.commits.load(Ordering::Relaxed)
     }
 
-    fn ended(&self) -> usize {
+    pub(crate) fn ended(&self) -> usize {
         self.ended.load(Ordering::Acquire)
     }
 

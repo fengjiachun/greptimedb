@@ -53,6 +53,8 @@ mod flush_test;
 #[cfg(test)]
 mod index_build_test;
 #[cfg(test)]
+mod late_commit_test;
+#[cfg(test)]
 mod lease_test;
 #[cfg(any(test, feature = "test"))]
 pub mod listener;
