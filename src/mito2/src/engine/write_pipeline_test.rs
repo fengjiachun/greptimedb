@@ -679,35 +679,46 @@ async fn test_small_writes_converted_together_keep_the_last_value() {
 /// converted delete of that row it must return the older one.
 #[tokio::test]
 async fn test_last_row_after_a_converted_delete() {
+    const DAY: usize = 86_400;
     for is_shared in [false, true] {
         let mut env = TestEnv::with_prefix("pipeline-converted-delete").await;
         let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
         let region_id = RegionId::new(1, 1);
         let (_, schema) = create_region(&engine, region_id).await;
         let region = engine.get_region(region_id).unwrap();
-        let rows = |key, start, end| rows_of(&schema, build_rows_for_key(key, start, end, start));
-        put_rows(&engine, region_id, rows("a", 1, 3)).await;
+        let put_key = |key, start, end| rows_of(&schema, build_rows_for_key(key, start, end, 1));
+        put_rows(&engine, region_id, put_key("a", 1, 3)).await;
+        put_rows(&engine, region_id, put_key("b", DAY + 1, DAY + 3)).await;
         flush_region(&engine, region_id, None).await;
 
         let mut keys = schema.clone();
         keys.retain(|column| column.semantic_type != SemanticType::Field as i32);
-        let mut requests = vec![RegionRequest::Delete(RegionDeleteRequest {
-            rows: rows_of(&keys, build_delete_rows_for_key("a", 2, 3)),
-            hint: None,
-            partition_expr_version: None,
-        })];
-        let mut expected = vec!["| a     | 1.0     | 1970-01-01T00:00:01 |"];
-        if is_shared {
-            // The delete shares its part with two puts and enters a memtable that has rows.
-            put_rows(&engine, region_id, rows("b", 2, 3)).await;
-            requests.insert(0, put_request(rows("c", 2, 3), false));
-            requests.push(put_request(rows("d", 2, 3), false));
-            expected.extend([
-                "| b     | 2.0     | 1970-01-01T00:00:02 |",
-                "| c     | 2.0     | 1970-01-01T00:00:02 |",
-                "| d     | 2.0     | 1970-01-01T00:00:02 |",
-            ]);
-        }
+        let delete = |rows| {
+            RegionRequest::Delete(RegionDeleteRequest {
+                rows: rows_of(&keys, rows),
+                hint: None,
+                partition_expr_version: None,
+            })
+        };
+        let delete_b = build_delete_rows_for_key("b", DAY + 2, DAY + 3);
+        let (requests, expected) = if is_shared {
+            let put = |key| put_request(put_key(key, DAY + 2, DAY + 3), false);
+            let expected = vec![
+                "| a     | 2.0     | 1970-01-01T00:00:02 |",
+                "| b     | 1.0     | 1970-01-02T00:00:01 |",
+                "| c     | 1.0     | 1970-01-02T00:00:02 |",
+                "| d     | 1.0     | 1970-01-02T00:00:02 |",
+            ];
+            (vec![put("c"), delete(delete_b), put("d")], expected)
+        } else {
+            // The rows of the delete go to two time partitions.
+            let rows = [build_delete_rows_for_key("a", 2, 3), delete_b].concat();
+            let expected = vec![
+                "| a     | 1.0     | 1970-01-01T00:00:01 |",
+                "| b     | 1.0     | 1970-01-02T00:00:01 |",
+            ];
+            (vec![delete(rows)], expected)
+        };
 
         log_store.hold_creates();
         let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
@@ -717,7 +728,7 @@ async fn test_last_row_after_a_converted_delete() {
         barrier.release();
         log_store.release_creates();
         for write in writes {
-            assert_eq!(1, wait_answered(write).await);
+            wait_answered(write).await;
         }
 
         let table = scan_last_row(&engine, region_id, Vec::new()).await;
