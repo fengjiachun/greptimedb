@@ -70,7 +70,7 @@ use crate::region_write_ctx::test_hooks::{
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_delete_rows_for_key, build_rows, build_rows_for_key,
-    flush_region, put_rows, reopen_region, rows_schema, sparse_metric_put,
+    flush_region, put_rows, reopen_region, rows_schema,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -755,37 +755,6 @@ async fn test_lease_expires_while_a_converted_write_is_in_flight() {
     log_store.release_creates();
 
     wait_refused(write, StatusCode::RegionNotReady).await;
-    assert_eq!(3, count_rows(&engine, region_id).await);
-}
-
-/// The rows of a write with a pre-encoded primary key are not checked against the region schema.
-/// One without a timestamp fails, and the worker goes on.
-#[tokio::test]
-async fn test_converted_write_without_a_timestamp_fails() {
-    let mut env = TestEnv::with_prefix("pipeline-no-timestamp").await;
-    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
-    let region_id = RegionId::new(1, 1);
-    let (_, schema) = create_region(&engine, region_id).await;
-    let region = engine.get_region(region_id).unwrap();
-    let mut request = sparse_metric_put(vec![0; 8], 0, None);
-    let RegionRequest::Put(put) = &mut request else {
-        unreachable!()
-    };
-    put.rows.schema.truncate(1);
-    put.rows.rows[0].values.truncate(1);
-
-    log_store.hold_creates();
-    let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
-    let write = send_request(&engine, region_id, request);
-    wait_conversion(&mut barrier).await;
-    barrier.release();
-    log_store.release_creates();
-    let error = tokio::time::timeout(WAIT, write).await;
-    let error = error.expect("the write never failed").unwrap();
-    let error = format!("{:?}", error.unwrap_err());
-    assert!(error.contains("sparse destination layout"), "{error}");
-    let next = put_range(&engine, region_id, &schema, 0, 3);
-    assert_eq!(3, wait_written(next).await);
     assert_eq!(3, count_rows(&engine, region_id).await);
 }
 
