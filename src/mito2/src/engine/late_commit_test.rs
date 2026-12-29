@@ -12,80 +12,64 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tests for a catchup that commits around the rollback of its migration.
+//! Tests for a catchup that commits around the rollback of its migration, see
+//! <https://github.com/GreptimeTeam/greptimedb/issues/10075>.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api::region::RegionResponse;
-use api::v1::region::{StrictWindow, compact_request};
 use api::v1::{ColumnSchema, Rows};
-use async_trait::async_trait;
-use common_base::Plugins;
-use common_base::readable_size::ReadableSize;
-use common_datasource::compression::CompressionType;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
-use common_recordbatch::RecordBatches;
-use common_time::util::current_time_millis;
-use common_wal::config::object_store::{AckMode, FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
+use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
 use common_wal::options::{ObjectStoreWalOptions, WAL_OPTIONS_KEY, WalOptions};
-use datatypes::value::Value;
-use futures::TryStreamExt;
 use log_store::ObjectStoreLogStore;
 use object_store::ObjectStore;
-use object_store::layers::mock::{self, BytesRange, MockLayerBuilder, RpRead, oio};
 use object_store::services::Memory;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use partition::expr::col;
 use rstest::rstest;
-use store_api::ManifestVersion;
 use store_api::logstore::LogStore;
-use store_api::logstore::provider::Provider;
 use store_api::region_engine::{
-    RegionEngine, RegionManifestInfo, RegionRole, SetRegionRoleStateResponse,
-    SetRegionRoleStateSuccess, SettableRegionRoleState, SyncRegionFromResponse,
+    RegionEngine, RegionRole, SetRegionRoleStateResponse, SetRegionRoleStateSuccess,
+    SettableRegionRoleState,
 };
 use store_api::region_request::{
-    EnterStagingRequest, PathType, RegionCatchupRequest, RegionCleanUpRequest, RegionCloseRequest,
-    RegionCompactRequest, RegionDropRequest, RegionFlushReason, RegionFlushRequest,
-    RegionOpenRequest, RegionPutRequest, RegionRequest, RegionTruncateRequest,
-    StagingPartitionDirective,
+    PathType, RegionCatchupRequest, RegionFlushReason, RegionFlushRequest, RegionOpenRequest,
+    RegionPutRequest, RegionRequest,
 };
-use store_api::storage::{FileId, RegionId, ScanRequest};
-use tokio::sync::{Notify, oneshot};
+use store_api::storage::{RegionId, ScanRequest};
+use tokio::task::JoinHandle;
 
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
-use crate::engine::lease_test::promote_to_await_leader_lease;
-use crate::engine::listener::{EventListener, FlushCancellationListener};
-use crate::engine::open_test::new_dummy_fetcher;
-use crate::engine::region_hook::{RegionHook, RegionHookRef};
-use crate::engine::tail_replay_test::TailReplayListener;
-use crate::error::Error;
-use crate::manifest::action::{
-    PendingTail, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList, UptoKind,
+use crate::engine::object_store_wal_test::{
+    CANDIDATE_LEASE_ID, close_region, is_replaced, next_manifest_version, open_request, scan_rows,
+    stored_entry_ids, wait_until, wal_config,
 };
-use crate::manifest::storage::{checkpoint_file, delta_file, gen_path, manifest_dir};
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
-use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
-use crate::sst::file::FileMeta;
+use crate::engine::staging_test::put_range_skip_wal;
+use crate::engine::tail_replay_test::TailReplayListener;
+use crate::error::{Error, Result};
+use crate::manifest::action::{PendingTail, RegionManifest, UptoKind};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
-    CheckpointTaskBlocker, CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key,
-    encode_delta, flush_region, nop_action, publish_delta, put_rows, reopen_region, rows_schema,
-    set_skip_wal_request,
+    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, flush_region, put_rows,
+    rows_schema,
 };
 use crate::time_provider::StdTimeProvider;
-use crate::time_provider::mock::MockTimeProvider;
 use crate::wal::EntryId;
 
-/// The datanode the region leads on in the tests of a late handover.
+/// The datanode the region leads on.
 const NODE_A: u64 = 0;
-/// The datanode a migration moves the region to in the tests of a late handover.
+/// The datanode a migration moves the region to.
 const NODE_B: u64 = 1;
+/// How long the leases of the tests last, unless a test lets them expire.
+const LEASE: Duration = Duration::from_secs(60);
+
+/// The catchup of an upgrade instruction that runs on [NODE_B].
+type Upgrade = JoinHandle<Result<RegionResponse, BoxedError>>;
 
 /// WAL options with the cluster's WAL prefix, which every datanode resolves to its own WAL.
 fn cluster_wal_options() -> HashMap<String, String> {
@@ -99,7 +83,7 @@ fn cluster_wal_options() -> HashMap<String, String> {
 /// Two datanodes with write leases that share the data storage and the WAL storage of a region
 /// that leads on [NODE_A].
 struct TwoNodes {
-    _env: TestEnv,
+    env: TestEnv,
     log_store_a: Arc<ObjectStoreLogStore>,
     log_store_b: Arc<ObjectStoreLogStore>,
     engine_a: MitoEngine,
@@ -128,12 +112,18 @@ impl TwoNodes {
             .await
             .unwrap();
             let listener = (node_id == NODE_B).then(|| listener_b.clone() as _);
+            env = env.with_node_id(node_id);
             let engine = env
-                .create_engine_of_node(node_id, MitoConfig::default(), log_store.clone(), listener)
+                .create_engine_with_log_store_and_time(
+                    MitoConfig::default(),
+                    log_store.clone(),
+                    Arc::new(StdTimeProvider),
+                    listener,
+                )
                 .await;
             engine.require_write_lease();
             engine.freeze_lease_clock(Instant::now());
-            engine.renew_node_lease(Instant::now() + Duration::from_secs(60));
+            engine.renew_node_lease(Instant::now() + LEASE);
             engines.push(engine);
             log_stores.push(log_store);
         }
@@ -152,7 +142,7 @@ impl TwoNodes {
             .await
             .unwrap();
         let nodes = Self {
-            _env: env,
+            env,
             log_store_a,
             log_store_b,
             engine_a,
@@ -174,7 +164,7 @@ impl TwoNodes {
                 self.region_id,
                 RegionRole::Leader,
                 Instant::now(),
-                Instant::now() + Duration::from_secs(60),
+                Instant::now() + LEASE,
                 None,
             )
             .unwrap()
@@ -219,40 +209,94 @@ impl TwoNodes {
         assert!(self.region(&self.engine_a).is_writable());
     }
 
-    /// Opens the region on [NODE_B] as a migration's candidate.
-    async fn open_on_b(&self) {
+    /// Grants the region on [NODE_A] a lease of a heartbeat sent now and, as the datanode does
+    /// for an applied Leader lease of a region that was no leader, promotes it gracefully.
+    async fn heartbeat_a(&self, role: RegionRole, deadline: Instant) {
+        let a = &self.engine_a;
+        a.renew_node_lease(deadline);
+        let was_follower = a.role(self.region_id) == Some(RegionRole::Follower);
+        let applied = a
+            .set_region_role_with_lease(self.region_id, role, Instant::now(), deadline, None)
+            .unwrap();
+        if applied && was_follower && role == RegionRole::Leader {
+            a.set_region_role_state_gracefully(self.region_id, SettableRegionRoleState::Leader)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Lets the leases granted so far to [NODE_A] expire. Returns the deadline of the leases of a
+    /// later heartbeat.
+    fn expire_leases_of_a(&self) -> Instant {
+        let expired = Instant::now() + 2 * LEASE;
+        self.engine_a.freeze_lease_clock(expired);
+        expired + LEASE
+    }
+
+    /// As [Self::expire_leases_of_a], and makes the region a Follower, as its countdown does.
+    fn demote_a_on_expiry(&self) -> Instant {
+        let deadline = self.expire_leases_of_a();
+        self.engine_a
+            .set_region_role(self.region_id, RegionRole::Follower)
+            .unwrap();
+        deadline
+    }
+
+    /// Commits the empty edit of a catchup on [NODE_A], a Follower, which takes the next manifest
+    /// version.
+    async fn commit_empty_edit_on_a(&self) -> Result<()> {
+        let region = self.region(&self.engine_a);
+        if let Some(hook) = region.manifest_ctx.commit_catchup(|| false).await? {
+            hook.fire().await;
+        }
+        Ok(())
+    }
+
+    /// Opens the region on `engine`, a Follower until a lease or a catchup.
+    async fn open(&self, engine: &MitoEngine, skip_wal_replay: bool) {
         let request = RegionRequest::Open(RegionOpenRequest {
-            engine: String::new(),
-            table_dir: self.table_dir.clone(),
             options: cluster_wal_options(),
-            skip_wal_replay: true,
-            path_type: PathType::Bare,
-            checkpoint: None,
-            requirements: Default::default(),
+            skip_wal_replay,
+            ..open_request(self.table_dir.clone())
         });
-        self.engine_b
+        engine
             .handle_request(self.region_id, request)
             .await
             .unwrap();
     }
 
-    /// Starts the handover of the upgrade instruction on [NODE_B], with `entry_id` reported by
-    /// [NODE_A], and holds it at its hand-off, before it takes the manifest lock.
-    async fn start_held_handover(
-        &self,
-        entry_id: EntryId,
-    ) -> tokio::task::JoinHandle<Result<RegionResponse, BoxedError>> {
-        self.log_store_b.hold_creates();
-        let engine = self.engine_b.clone();
-        let region_id = self.region_id;
-        let request = RegionRequest::Catchup(RegionCatchupRequest {
+    /// Opens the region on [NODE_B] as a migration's candidate.
+    async fn open_on_b(&self) {
+        self.open(&self.engine_b, true).await;
+    }
+
+    /// The catchup request of an upgrade instruction: a handover up to the `entry_id` that
+    /// [NODE_A] reported or, without it, a takeover.
+    fn upgrade_request(&self, entry_id: Option<EntryId>) -> (RegionId, RegionCatchupRequest) {
+        let request = RegionCatchupRequest {
             set_writable: true,
-            entry_id: Some(entry_id),
+            entry_id,
             source_node_id: Some(NODE_A),
             candidate_lease_id: Some(CANDIDATE_LEASE_ID),
             ..Default::default()
-        });
-        let handover = tokio::spawn(async move { engine.handle_request(region_id, request).await });
+        };
+        (self.region_id, request)
+    }
+
+    /// Sends [NODE_B] the catchup of an upgrade instruction in a batch, as the datanode does.
+    /// The caller waits for it until the returned task is aborted.
+    fn spawn_upgrade(&self, entry_id: Option<EntryId>) -> Upgrade {
+        let engine = self.engine_b.clone();
+        let request = self.upgrade_request(entry_id);
+        tokio::spawn(async move {
+            let mut responses = engine
+                .handle_batch_catchup_requests(1, vec![request])
+                .await?;
+            responses.pop().unwrap().1
+        })
+    }
+
+    async fn wait_for_held_handoff(&self) {
         tokio::time::timeout(
             Duration::from_secs(10),
             self.log_store_b.wait_for_parked_creates(1),
@@ -260,8 +304,53 @@ impl TwoNodes {
         .await
         .unwrap()
         .unwrap();
+    }
+
+    /// Starts a handover on [NODE_B] up to the `entry_id` that [NODE_A] reported, and holds it at
+    /// its hand-off, after it read the manifest and before it takes the manifest lock.
+    async fn start_held_handover(&self, entry_id: EntryId) -> Upgrade {
+        self.log_store_b.hold_creates();
+        let handover = self.spawn_upgrade(Some(entry_id));
+        self.wait_for_held_handoff().await;
         assert!(!handover.is_finished());
         handover
+    }
+
+    fn grant_candidate_lease_to_b(&self) {
+        self.engine_b
+            .set_region_role_with_lease(
+                self.region_id,
+                RegionRole::Follower,
+                Instant::now(),
+                Instant::now() + LEASE,
+                Some(CANDIDATE_LEASE_ID),
+            )
+            .unwrap();
+    }
+
+    fn is_waiting_for_candidate_lease(&self) -> bool {
+        let leases = self.engine_b.inner.workers.granted_leases();
+        leases.is_waiting(self.region_id)
+    }
+
+    /// Starts a takeover on [NODE_B], grants the candidate lease it waits for, and holds it at
+    /// its hand-off, before it takes the manifest lock.
+    async fn start_held_takeover(&self) -> Upgrade {
+        self.log_store_b.hold_creates();
+        let takeover = self.spawn_upgrade(None);
+        wait_until(|| self.is_waiting_for_candidate_lease()).await;
+        self.grant_candidate_lease_to_b();
+        wait_until(|| !self.is_waiting_for_candidate_lease()).await;
+        self.wait_for_held_handoff().await;
+        assert!(!takeover.is_finished());
+        takeover
+    }
+
+    /// Lets a held `upgrade`, whose caller still waits for it, go on and returns its result.
+    async fn release_upgrade(&self, upgrade: Upgrade) -> Result<RegionResponse, BoxedError> {
+        assert!(!upgrade.is_finished());
+        self.log_store_b.release_creates();
+        upgrade.await.unwrap()
     }
 
     /// Writes rows `[0, 3)` and flushes them and rows `[3, 6)` that stay in the WAL of
@@ -269,25 +358,14 @@ impl TwoNodes {
     /// at its hand-off, then rolls the migration back: [NODE_A] leads again and acknowledges
     /// rows `[6, 9)` and updates of key 0 (flushed) to 100 and of key 3 (only in the WAL) to 33.
     /// Returns the held handover and the entry id the downgrade reported.
-    async fn roll_back_during_handover(
-        &self,
-    ) -> (
-        tokio::task::JoinHandle<Result<RegionResponse, BoxedError>>,
-        EntryId,
-    ) {
+    async fn roll_back_during_handover(&self) -> (Upgrade, EntryId) {
         self.roll_back_during_handover_opened(false).await
     }
 
     /// As [Self::roll_back_during_handover]; with `open_b_first`, [NODE_B] opens the region
     /// before the flush, as a migration opens its candidate before it flushes the leader, so it
     /// holds an older manifest than [NODE_A] when its handover starts.
-    async fn roll_back_during_handover_opened(
-        &self,
-        open_b_first: bool,
-    ) -> (
-        tokio::task::JoinHandle<Result<RegionResponse, BoxedError>>,
-        EntryId,
-    ) {
+    async fn roll_back_during_handover_opened(&self, open_b_first: bool) -> (Upgrade, EntryId) {
         let a = &self.engine_a;
         self.put(a, build_rows(0, 3)).await;
         if open_b_first {
@@ -308,6 +386,7 @@ impl TwoNodes {
         self.put(a, build_rows(6, 9)).await;
         self.put(a, build_rows_for_key("0", 0, 1, 100)).await;
         self.put(a, build_rows_for_key("3", 3, 4, 33)).await;
+        assert!(!handover.is_finished());
         (handover, last)
     }
 
@@ -339,6 +418,58 @@ impl TwoNodes {
         self.lease_a().await;
     }
 
+    /// Writes rows `[0, 3)` and flushes them after [NODE_B] opened the region, so [NODE_B] is
+    /// behind the manifest of [NODE_A], and rows `[3, 6)` that stay in the WAL of [NODE_A].
+    async fn write_behind_candidate(&self) {
+        let a = &self.engine_a;
+        self.put(a, build_rows(0, 3)).await;
+        self.open_on_b().await;
+        flush_region(a, self.region_id, None).await;
+        self.put(a, build_rows(3, 6)).await;
+    }
+
+    /// [NODE_A], leading again, acknowledges rows `[6, 9)`, flushes if `commit`, and acknowledges
+    /// rows `[10, 12)` written without the WAL.
+    async fn write_after_rollback(&self, commit: bool) {
+        let a = &self.engine_a;
+        self.put(a, build_rows(6, 9)).await;
+        if commit {
+            flush_region(a, self.region_id, None).await;
+        }
+        self.put_skip_wal(a, 10, 12).await;
+        assert_eq!(acknowledged_after_rollback(), self.scan(a).await);
+    }
+
+    /// Asserts that [NODE_B] is writable and committed the version after [NODE_A]'s, that
+    /// [NODE_A]'s next commit conflicts, and that of the rows [NODE_A] acknowledged exactly those
+    /// written without the WAL are lost.
+    async fn assert_committed_and_rows_lost(&self, deadline: Instant) {
+        let (a, b) = (&self.engine_a, &self.engine_b);
+        assert!(self.region(b).is_writable());
+        assert_eq!(
+            self.manifest(a).await.manifest_version + 1,
+            self.manifest(b).await.manifest_version
+        );
+        self.close(b).await;
+        assert_eq!(acknowledged_after_rollback(), self.scan(a).await);
+        self.reload_a().await;
+        self.heartbeat_a(RegionRole::Leader, deadline).await;
+        wait_until(|| !self.region(a).version().has_pending_tails()).await;
+        assert_eq!(expected_rows(0, 9, &[]), self.scan(a).await);
+    }
+
+    /// Asserts that [NODE_A]'s next commit takes the next version and keeps every row.
+    async fn assert_nothing_committed_by_b(&self) {
+        let a = &self.engine_a;
+        let region = self.region(a);
+        let version = next_manifest_version(&region).await;
+        flush_region(a, self.region_id, None).await;
+        assert_eq!(version, self.manifest(a).await.manifest_version);
+        assert!(Arc::ptr_eq(&region, &self.region(a)));
+        assert!(region.is_writable());
+        assert_eq!(acknowledged_after_rollback(), self.scan(a).await);
+    }
+
     async fn manifest(&self, engine: &MitoEngine) -> Arc<RegionManifest> {
         self.region(engine).manifest_ctx.manifest().await
     }
@@ -346,7 +477,7 @@ impl TwoNodes {
     /// Returns the number of rows of each stored SST of the region that the manifest of
     /// `engine` does not reference.
     async fn unreferenced_ssts(&self, engine: &MitoEngine) -> Vec<i64> {
-        let store = self._env.get_object_store().unwrap();
+        let store = self.env.get_object_store().unwrap();
         let region_dir = region_dir_from_table_dir(&self.table_dir, self.region_id, PathType::Bare);
         let manifest = self.manifest(engine).await;
         let mut rows = Vec::new();
@@ -378,6 +509,10 @@ impl TwoNodes {
         put_rows(engine, self.region_id, rows).await;
     }
 
+    async fn put_skip_wal(&self, engine: &MitoEngine, start: usize, end: usize) {
+        put_range_skip_wal(engine, self.region_id, &self.schema, (start, end)).await;
+    }
+
     async fn close(&self, engine: &MitoEngine) {
         close_region(engine, self.region_id).await;
     }
@@ -385,14 +520,8 @@ impl TwoNodes {
     /// Returns the rows a scan of the region on `engine` reads, as `(tag, value, ts)` sorted by
     /// tag and ts.
     async fn scan(&self, engine: &MitoEngine) -> Vec<(String, String, String)> {
-        let stream = engine
-            .scan_to_stream(self.region_id, ScanRequest::default())
+        let mut rows = scan_rows(engine, self.region_id)
             .await
-            .unwrap();
-        let batches = RecordBatches::try_collect(stream).await.unwrap();
-        let mut rows = batches
-            .pretty_print()
-            .unwrap()
             .lines()
             .filter(|line| line.starts_with("| ") && !line.contains("tag_0"))
             .map(|line| {
@@ -438,6 +567,14 @@ fn expected_rows(
     rows
 }
 
+/// The rows [NODE_A] acknowledged once [TwoNodes::write_after_rollback] returned.
+fn acknowledged_after_rollback() -> Vec<(String, String, String)> {
+    let mut rows = expected_rows(0, 9, &[]);
+    rows.extend(expected_rows(10, 12, &[]));
+    rows.sort();
+    rows
+}
+
 /// Returns whether `error` is the refusal of a region that has WAL tails to recover.
 fn is_pending_tails_refusal(error: &BoxedError) -> bool {
     matches!(
@@ -469,8 +606,7 @@ async fn test_late_handover_commit_after_rollback(#[case] open_b_first: bool) {
     assert!(a_last > last);
 
     nodes.listener_b.hold_from(1);
-    nodes.log_store_b.release_creates();
-    handover.await.unwrap().unwrap();
+    nodes.release_upgrade(handover).await.unwrap();
 
     // NODE_B commits the next version on top of NODE_A's latest: no rows of its own, a floor of
     // NODE_B at the reported entry, NODE_A's entries above the flushed one up to it as a tail,
@@ -562,8 +698,7 @@ async fn test_candidate_replays_tail_before_its_close() {
     let (handover, last) = nodes.roll_back_during_handover().await;
     let before = nodes.manifest(a).await;
     let a_last = nodes.region(a).version_control.current().last_entry_id;
-    nodes.log_store_b.release_creates();
-    handover.await.unwrap().unwrap();
+    nodes.release_upgrade(handover).await.unwrap();
     wait_until(|| !nodes.region(b).version().has_pending_tails()).await;
     let replayed = nodes.manifest(b).await;
     assert_eq!(before.manifest_version + 2, replayed.manifest_version);
@@ -603,8 +738,7 @@ async fn test_rolled_back_leader_and_candidate_both_replay_tail() {
     let (a, b) = (&nodes.engine_a, &nodes.engine_b);
     let (handover, _) = nodes.roll_back_during_handover().await;
     nodes.listener_b.hold_from(1);
-    nodes.log_store_b.release_creates();
-    handover.await.unwrap().unwrap();
+    nodes.release_upgrade(handover).await.unwrap();
     // NODE_B's replay has written its SST and waits to commit it.
     wait_until(|| nodes.listener_b.commits() >= 1).await;
     let handed_over = nodes.manifest(b).await.manifest_version;
@@ -643,8 +777,7 @@ async fn test_late_handover_after_commit_of_rolled_back_leader() {
     let version = next_manifest_version(&region).await;
     assert_eq!(read_by_b + 2, version);
 
-    nodes.log_store_b.release_creates();
-    let error = handover.await.unwrap().unwrap_err();
+    let error = nodes.release_upgrade(handover).await.unwrap_err();
     assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
     let region_b = nodes.region(b);
     assert!(region_b.is_follower());
@@ -672,8 +805,7 @@ async fn test_close_before_late_handover_commit() {
     let version = next_manifest_version(&nodes.region(a)).await;
 
     nodes.close(b).await;
-    nodes.log_store_b.release_creates();
-    let error = handover.await.unwrap().unwrap_err();
+    let error = nodes.release_upgrade(handover).await.unwrap_err();
     assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
     assert!(b.get_region(nodes.region_id).is_none());
 
@@ -701,23 +833,12 @@ async fn test_writes_to_late_handover_candidate() {
     let (a, b) = (&nodes.engine_a, &nodes.engine_b);
     let (handover, _) = nodes.roll_back_during_handover().await;
     nodes.listener_b.hold_from(1);
-    nodes.log_store_b.release_creates();
-    handover.await.unwrap().unwrap();
+    nodes.release_upgrade(handover).await.unwrap();
     let region_b = nodes.region(b);
     assert!(region_b.is_writable());
     let handed_over = nodes.manifest(b).await.manifest_version;
 
-    let put = RegionRequest::Put(RegionPutRequest {
-        skip_wal: false,
-        rows: Rows {
-            schema: nodes.schema.clone(),
-            rows: build_rows_for_key("20", 20, 21, 20),
-        },
-        hint: None,
-        partition_expr_version: None,
-    });
-    let written = b.handle_request(nodes.region_id, put).await.unwrap();
-    assert_eq!(1, written.affected_rows);
+    nodes.put(b, build_rows(20, 21)).await;
     nodes.close(b).await;
 
     // The close committed no flush: NODE_A reloads at the version of the handover.
@@ -729,24 +850,11 @@ async fn test_writes_to_late_handover_candidate() {
         nodes.scan(a).await
     );
 
-    let request = RegionRequest::Open(RegionOpenRequest {
-        engine: String::new(),
-        table_dir: nodes.table_dir.clone(),
-        options: cluster_wal_options(),
-        skip_wal_replay: false,
-        path_type: PathType::Bare,
-        checkpoint: None,
-        requirements: Default::default(),
-    });
-    b.handle_request(nodes.region_id, request).await.unwrap();
+    nodes.open(b, false).await;
     assert_eq!(1, nodes.region(b).version().memtables.num_rows());
     let scanned = nodes.scan(b).await;
     assert!(
-        scanned.contains(&(
-            "20".to_string(),
-            "20.0".to_string(),
-            "1970-01-01T00:00:20".to_string()
-        )),
+        scanned.contains(&expected_rows(20, 21, &[])[0]),
         "{scanned:?}"
     );
 }
@@ -762,17 +870,7 @@ async fn test_skip_wal_rows_after_late_handover_commit() {
     let nodes = TwoNodes::new("skip-wal-rows-after-late-handover").await;
     let (a, b) = (&nodes.engine_a, &nodes.engine_b);
     let (handover, _) = nodes.roll_back_during_handover().await;
-    let put = RegionRequest::Put(RegionPutRequest {
-        skip_wal: true,
-        rows: Rows {
-            schema: nodes.schema.clone(),
-            rows: build_rows(10, 12),
-        },
-        hint: None,
-        partition_expr_version: None,
-    });
-    let written = a.handle_request(nodes.region_id, put).await.unwrap();
-    assert_eq!(2, written.affected_rows);
+    nodes.put_skip_wal(a, 10, 12).await;
     assert!(a.has_skip_wal_writes(nodes.region_id));
     let mut acknowledged = expected_rows(0, 9, &[(0, 100.0), (3, 33.0)]);
     acknowledged.extend(expected_rows(10, 12, &[]));
@@ -780,8 +878,7 @@ async fn test_skip_wal_rows_after_late_handover_commit() {
     assert_eq!(acknowledged, nodes.scan(a).await);
     // NODE_B commits no tail replay before its close.
     nodes.listener_b.hold_from(1);
-    nodes.log_store_b.release_creates();
-    handover.await.unwrap().unwrap();
+    nodes.release_upgrade(handover).await.unwrap();
     nodes.close(b).await;
     // NODE_A does not know of the commit yet: it reads the rows and acknowledges more.
     assert_eq!(acknowledged, nodes.scan(a).await);
@@ -812,79 +909,6 @@ enum TakeoverSource {
     Restarted,
 }
 
-impl TwoNodes {
-    /// Grants the region on [NODE_A] a lease of a heartbeat sent now and, as the datanode does
-    /// for an applied Leader lease of a region that was no leader, promotes it gracefully.
-    async fn heartbeat_a(&self, role: RegionRole, deadline: Instant) {
-        let a = &self.engine_a;
-        a.renew_node_lease(deadline);
-        let was_follower = a.role(self.region_id) == Some(RegionRole::Follower);
-        let applied = a
-            .set_region_role_with_lease(self.region_id, role, Instant::now(), deadline, None)
-            .unwrap();
-        if applied && was_follower && role == RegionRole::Leader {
-            a.set_region_role_state_gracefully(self.region_id, SettableRegionRoleState::Leader)
-                .await
-                .unwrap();
-        }
-    }
-
-    /// Sends [NODE_B] the catchup of an upgrade instruction without an entry id, and grants the
-    /// candidate lease it waits for. Returns the takeover held at its hand-off, before it takes
-    /// the manifest lock.
-    async fn start_held_takeover(
-        &self,
-    ) -> tokio::task::JoinHandle<Vec<(RegionId, Result<RegionResponse, BoxedError>)>> {
-        self.log_store_b.hold_creates();
-        let region_id = self.region_id;
-        let request = RegionCatchupRequest {
-            set_writable: true,
-            source_node_id: Some(NODE_A),
-            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
-            ..Default::default()
-        };
-        let takeover = tokio::spawn({
-            let engine = self.engine_b.clone();
-            async move {
-                engine
-                    .handle_batch_catchup_requests(1, vec![(region_id, request)])
-                    .await
-                    .unwrap()
-            }
-        });
-        let leases = self.engine_b.inner.workers.granted_leases();
-        wait_until(|| leases.is_waiting(region_id)).await;
-        self.engine_b
-            .set_region_role_with_lease(
-                region_id,
-                RegionRole::Follower,
-                Instant::now(),
-                Instant::now() + Duration::from_secs(60),
-                Some(CANDIDATE_LEASE_ID),
-            )
-            .unwrap();
-        wait_until(|| !leases.is_waiting(region_id)).await;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            self.log_store_b.wait_for_parked_creates(1),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(!takeover.is_finished());
-        takeover
-    }
-
-    async fn commit_takeover(
-        &self,
-        takeover: tokio::task::JoinHandle<Vec<(RegionId, Result<RegionResponse, BoxedError>)>>,
-    ) {
-        self.log_store_b.release_creates();
-        let (_, result) = takeover.await.unwrap().pop().unwrap();
-        result.unwrap();
-    }
-}
-
 /// The downgrade of a migration does not reach [NODE_A], so the migration waits until
 /// [NODE_A]'s lease expired and takes the region over on [NODE_B], then rolls back. Whatever
 /// `source` went through, the next Leader lease makes it writable at the manifest it held, so
@@ -909,10 +933,7 @@ async fn test_takeover_commit_around_rollback(
     flush_region(a, nodes.region_id, None).await;
     nodes.put(a, build_rows(3, 6)).await;
 
-    // The leases granted so far end within 60 seconds.
-    let expired = Instant::now() + Duration::from_secs(90);
-    a.freeze_lease_clock(expired);
-    let deadline = expired + Duration::from_secs(60);
+    let deadline = nodes.expire_leases_of_a();
     let put = RegionRequest::Put(RegionPutRequest {
         skip_wal: false,
         rows: Rows {
@@ -932,22 +953,13 @@ async fn test_takeover_commit_around_rollback(
                 .heartbeat_a(RegionRole::DowngradingLeader, deadline)
                 .await;
             assert_eq!(
-                RegionRoleState::Leader(RegionLeaderState::Downgrading),
+                RegionState::Leader(LeaderState::DOWNGRADING),
                 nodes.region(a).state()
             );
         }
         TakeoverSource::Restarted => {
             nodes.close(a).await;
-            let request = RegionRequest::Open(RegionOpenRequest {
-                engine: String::new(),
-                table_dir: nodes.table_dir.clone(),
-                options: cluster_wal_options(),
-                skip_wal_replay: false,
-                path_type: PathType::Bare,
-                checkpoint: None,
-                requirements: Default::default(),
-            });
-            a.handle_request(nodes.region_id, request).await.unwrap();
+            nodes.open(a, false).await;
             assert!(nodes.region(a).is_follower());
         }
     }
@@ -956,7 +968,7 @@ async fn test_takeover_commit_around_rollback(
     // NODE_B commits no tail replay before its close.
     nodes.listener_b.hold_from(1);
     let takeover = if commit_first {
-        nodes.commit_takeover(takeover).await;
+        nodes.release_upgrade(takeover).await.unwrap();
         None
     } else {
         Some(takeover)
@@ -967,19 +979,9 @@ async fn test_takeover_commit_around_rollback(
     assert!(nodes.region(a).is_writable());
     assert_eq!(held_by_a, nodes.manifest(a).await.manifest_version);
     nodes.put(a, build_rows(6, 9)).await;
-    let put = RegionRequest::Put(RegionPutRequest {
-        skip_wal: true,
-        rows: Rows {
-            schema: nodes.schema.clone(),
-            rows: build_rows(10, 12),
-        },
-        hint: None,
-        partition_expr_version: None,
-    });
-    let written = a.handle_request(nodes.region_id, put).await.unwrap();
-    assert_eq!(2, written.affected_rows);
+    nodes.put_skip_wal(a, 10, 12).await;
     if let Some(takeover) = takeover {
-        nodes.commit_takeover(takeover).await;
+        nodes.release_upgrade(takeover).await.unwrap();
     }
     assert_eq!(held_by_a + 1, nodes.manifest(b).await.manifest_version);
     nodes.close(b).await;
@@ -1000,215 +1002,56 @@ async fn test_takeover_commit_around_rollback(
 async fn test_skip_wal_rows_survive_lease_expiry() {
     let nodes = TwoNodes::new("skip-wal-rows-lease-expiry").await;
     let a = &nodes.engine_a;
-    let put = RegionRequest::Put(RegionPutRequest {
-        skip_wal: true,
-        rows: Rows {
-            schema: nodes.schema.clone(),
-            rows: build_rows(0, 3),
-        },
-        hint: None,
-        partition_expr_version: None,
-    });
-    a.handle_request(nodes.region_id, put).await.unwrap();
-    let expired = Instant::now() + Duration::from_secs(90);
-    a.freeze_lease_clock(expired);
-    a.set_region_role(nodes.region_id, RegionRole::Follower)
-        .unwrap();
+    nodes.put_skip_wal(a, 0, 3).await;
+    let deadline = nodes.demote_a_on_expiry();
 
-    nodes
-        .heartbeat_a(RegionRole::Leader, expired + Duration::from_secs(60))
-        .await;
+    nodes.heartbeat_a(RegionRole::Leader, deadline).await;
 
     assert!(a.has_skip_wal_writes(nodes.region_id));
     flush_region(a, nodes.region_id, None).await;
     assert_eq!(expected_rows(0, 3, &[]), nodes.scan(a).await);
 }
 
-impl TwoNodes {
-    /// Sends [NODE_B] the catchups of an upgrade instruction in one batch, as the datanode does,
-    /// and gives up on them once `delayed` returns, as the datanode does when its timeout fires:
-    /// the timeout drops the future of the batch.
-    async fn give_up_catchups(
-        &self,
-        parallelism: usize,
-        requests: Vec<(RegionId, RegionCatchupRequest)>,
-        delayed: impl Future<Output = ()>,
-    ) {
-        let mut catchups = Box::pin(
-            self.engine_b
-                .handle_batch_catchup_requests(parallelism, requests),
-        );
-        tokio::select! {
-            result = &mut catchups => panic!("the catchups ended: {:?}", result.map(|_| ())),
-            () = delayed => {}
-        }
-        tokio::time::timeout(Duration::from_millis(1), catchups)
-            .await
-            .map(|_| ())
-            .unwrap_err();
-    }
-
-    /// The catchup request of an upgrade instruction, a takeover without `entry_id`.
-    fn upgrade_request(&self, entry_id: Option<EntryId>) -> (RegionId, RegionCatchupRequest) {
-        let request = RegionCatchupRequest {
-            set_writable: true,
-            entry_id,
-            source_node_id: Some(NODE_A),
-            candidate_lease_id: Some(CANDIDATE_LEASE_ID),
-            ..Default::default()
-        };
-        (self.region_id, request)
-    }
-
-    fn grant_candidate_lease_to_b(&self) {
-        self.engine_b
-            .set_region_role_with_lease(
-                self.region_id,
-                RegionRole::Follower,
-                Instant::now(),
-                Instant::now() + Duration::from_secs(60),
-                Some(CANDIDATE_LEASE_ID),
-            )
-            .unwrap();
-    }
-
-    async fn wait_for_held_handoff(&self) {
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            self.log_store_b.wait_for_parked_creates(1),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    }
-
-    /// Writes rows `[0, 3)` and flushes them after [NODE_B] opened the region, so [NODE_B] is
-    /// behind the manifest of [NODE_A], and rows `[3, 6)` that stay in the WAL of [NODE_A].
-    async fn write_behind_candidate(&self) {
-        let a = &self.engine_a;
-        self.put(a, build_rows(0, 3)).await;
-        self.open_on_b().await;
-        flush_region(a, self.region_id, None).await;
-        self.put(a, build_rows(3, 6)).await;
-    }
-
-    /// [NODE_A], leading again, acknowledges rows `[6, 9)`, flushes if `commit`, and acknowledges
-    /// rows `[10, 12)` written without the WAL.
-    async fn write_after_rollback(&self, commit: bool) {
-        let a = &self.engine_a;
-        self.put(a, build_rows(6, 9)).await;
-        if commit {
-            flush_region(a, self.region_id, None).await;
-        }
-        let put = RegionRequest::Put(RegionPutRequest {
-            skip_wal: true,
-            rows: Rows {
-                schema: self.schema.clone(),
-                rows: build_rows(10, 12),
-            },
-            hint: None,
-            partition_expr_version: None,
-        });
-        let written = a.handle_request(self.region_id, put).await.unwrap();
-        assert_eq!(2, written.affected_rows);
-        assert_eq!(acknowledged_after_rollback(), self.scan(a).await);
-    }
-
-    /// Waits until [NODE_B] is writable and asserts that it committed the version after
-    /// [NODE_A]'s, that [NODE_A]'s next commit conflicts, and that of the rows [NODE_A]
-    /// acknowledged exactly those written without the WAL are lost.
-    async fn assert_committed_and_rows_lost(&self, deadline: Instant) {
-        let (a, b) = (&self.engine_a, &self.engine_b);
-        wait_until(|| self.region(b).is_writable()).await;
-        assert_eq!(
-            self.manifest(a).await.manifest_version + 1,
-            self.manifest(b).await.manifest_version
-        );
-        self.close(b).await;
-        assert_eq!(acknowledged_after_rollback(), self.scan(a).await);
-        self.reload_a().await;
-        self.heartbeat_a(RegionRole::Leader, deadline).await;
-        wait_until(|| !self.region(a).version().has_pending_tails()).await;
-        assert_eq!(expected_rows(0, 9, &[]), self.scan(a).await);
-    }
-
-    /// Asserts that [NODE_A]'s next commit takes the next version and keeps every row.
-    async fn assert_nothing_committed_by_b(&self) {
-        let a = &self.engine_a;
-        let region = self.region(a);
-        let version = next_manifest_version(&region).await;
-        flush_region(a, self.region_id, None).await;
-        assert_eq!(version, self.manifest(a).await.manifest_version);
-        assert!(Arc::ptr_eq(&region, &self.region(a)));
-        assert!(region.is_writable());
-        assert_eq!(acknowledged_after_rollback(), self.scan(a).await);
-    }
-}
-
-/// The rows [NODE_A] acknowledged once [TwoNodes::write_after_rollback] returned.
-fn acknowledged_after_rollback() -> Vec<(String, String, String)> {
-    let mut rows = expected_rows(0, 9, &[]);
-    rows.extend(expected_rows(10, 12, &[]));
-    rows.sort();
-    rows
-}
-
-/// The datanode gives up on a handover that is delayed in [NODE_B]'s engine, and the migration
-/// rolls back. The handover goes on and commits after [NODE_A] acknowledged rows as the leader
-/// again, whether it is delayed
-/// - at its hand-off, after it read the manifest;
-/// - or before it reads the manifest (`before_reopen`): then also on top of a version that
-///   [NODE_A] committed after the rollback.
-///
-/// [NODE_A]'s next commit conflicts, and its rows written without the WAL are lost.
-#[rstest]
+/// A handover on [NODE_B] whose caller gives up, as the datanode does when its timeout fires,
+/// commits nothing, even if it reads the manifest only after [NODE_A] committed as the leader
+/// again: it reopens the region at [NODE_A]'s version and ends there.
 #[tokio::test]
-async fn test_handover_commits_after_its_caller_gave_up(
-    #[values(false, true)] before_reopen: bool,
-) {
-    let nodes = TwoNodes::new("handover-caller-gave-up").await;
+async fn test_abandoned_handover_commits_nothing_after_rollback() {
+    let nodes = TwoNodes::new("abandoned-handover-after-rollback").await;
     let (a, b) = (&nodes.engine_a, &nodes.engine_b);
     nodes.write_behind_candidate().await;
     let last = nodes.downgrade_a().await;
-    let request = nodes.upgrade_request(Some(last));
-    // NODE_B commits no tail replay before its close.
-    nodes.listener_b.hold_from(1);
     let reopen = &nodes.listener_b.park_catchup_reopen;
-    if before_reopen {
-        reopen.arm();
-        nodes
-            .give_up_catchups(1, vec![request], reopen.wait_entered())
-            .await;
-    } else {
-        nodes.log_store_b.hold_creates();
-        nodes
-            .give_up_catchups(1, vec![request], nodes.wait_for_held_handoff())
-            .await;
-        // A retry is refused while the catchup nobody waits for runs.
-        let retried = b.handle_batch_catchup_requests(1, vec![request]).await;
-        let error = retried.unwrap().pop().unwrap().1.unwrap_err();
-        assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
-    }
+    reopen.arm();
+    let handover = nodes.spawn_upgrade(Some(last));
+    reopen.wait_entered().await;
+    handover.abort();
+    assert!(handover.await.unwrap_err().is_cancelled());
 
     nodes.roll_back_to_a().await;
-    nodes.write_after_rollback(before_reopen).await;
-    assert!(nodes.region(b).is_follower());
-    assert!(nodes.manifest(b).await.manifest_version <= nodes.manifest(a).await.manifest_version);
+    nodes.write_after_rollback(true).await;
+    let opened = nodes.region(b);
+    assert!(opened.manifest_ctx.is_catching_up());
+    let committed = nodes.manifest(a).await.manifest_version;
+    assert!(nodes.manifest(b).await.manifest_version < committed);
     reopen.release();
-    nodes.log_store_b.release_creates();
 
-    nodes
-        .assert_committed_and_rows_lost(Instant::now() + Duration::from_secs(60))
-        .await;
+    wait_until(|| {
+        !nodes.region(b).manifest_ctx.is_catching_up() && !b.is_region_catching_up(nodes.region_id)
+    })
+    .await;
+    assert!(is_replaced(b, &opened));
+    assert!(nodes.region(b).is_follower());
+    assert_eq!(committed, nodes.manifest(b).await.manifest_version);
+    nodes.assert_nothing_committed_by_b().await;
 }
 
-/// As [test_handover_commits_after_its_caller_gave_up], with two regions in the batch. With one
-/// permit the second region still waits for it when the datanode gives up, so its catchup never
-/// reaches the worker and commits nothing. With two permits both regions commit.
-#[rstest]
+/// The caller of a batch of two handovers gives up while the first is held at its hand-off and
+/// the second waits for the only permit. The first commits nothing, and the second never reaches
+/// the worker.
 #[tokio::test]
-async fn test_batch_handover_after_its_caller_gave_up(#[values(1, 2)] parallelism: usize) {
-    let mut nodes = TwoNodes::new("batch-handover-caller-gave-up").await;
+async fn test_abandoned_batch_never_starts_handover_waiting_for_permit() {
+    let mut nodes = TwoNodes::new("abandoned-batch-handover").await;
     let regions = [nodes.region_id, RegionId::new(1, 2)];
     let create = CreateRequestBuilder::new()
         .insert_option(WAL_OPTIONS_KEY, &cluster_wal_options()[WAL_OPTIONS_KEY])
@@ -1226,128 +1069,91 @@ async fn test_batch_handover_after_its_caller_gave_up(#[values(1, 2)] parallelis
         let last = nodes.downgrade_a().await;
         requests.push(nodes.upgrade_request(Some(last)));
     }
-    nodes.listener_b.hold_from(1);
     nodes.log_store_b.hold_creates();
-    nodes
-        .give_up_catchups(parallelism, requests, nodes.wait_for_held_handoff())
-        .await;
+    let b = nodes.engine_b.clone();
+    let batch = tokio::spawn({
+        let b = b.clone();
+        async move { b.handle_batch_catchup_requests(1, requests).await }
+    });
+    nodes.wait_for_held_handoff().await;
+    batch.abort();
+    assert!(batch.await.unwrap_err().is_cancelled());
     for region_id in regions {
         nodes.region_id = region_id;
         nodes.roll_back_to_a().await;
         nodes.write_after_rollback(false).await;
     }
-    nodes.log_store_b.release_creates();
-
-    let deadline = Instant::now() + Duration::from_secs(60);
-    nodes.region_id = regions[0];
-    nodes.assert_committed_and_rows_lost(deadline).await;
-    nodes.region_id = regions[1];
-    if parallelism == 2 {
-        nodes.assert_committed_and_rows_lost(deadline).await;
-        return;
-    }
-    // The worker answers a role change sent now after it handled every earlier request.
-    let b = &nodes.engine_b;
-    b.set_region_role_state_gracefully(nodes.region_id, SettableRegionRoleState::Follower)
+    // The worker answers a role change sent now after it handled every earlier request, and a
+    // handover it had started would still be held.
+    b.set_region_role_state_gracefully(regions[1], SettableRegionRoleState::Follower)
         .await
         .unwrap();
-    assert!(!b.is_region_catching_up(nodes.region_id));
-    assert!(!nodes.region(b).manifest_ctx.is_catching_up());
-    assert!(nodes.region(b).is_follower());
-    nodes.assert_nothing_committed_by_b().await;
-}
+    assert!(b.is_region_catching_up(regions[0]));
+    assert!(!b.is_region_catching_up(regions[1]));
+    nodes.log_store_b.release_creates();
+    wait_until(|| !b.is_region_catching_up(regions[0])).await;
 
-/// What delays a takeover in [NODE_B]'s engine when the datanode gives up on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TakeoverDelay {
-    /// Its hand-off, after its candidate lease arrived.
-    Handoff,
-    /// Its candidate lease, which the metasrv no longer grants after the rollback.
-    CandidateLease,
-    /// The reopen of the region, during which its candidate lease arrives and, after the
-    /// rollback, [NODE_A] commits.
-    Reopen,
-}
-
-/// As [test_handover_commits_after_its_caller_gave_up], for a takeover from a source whose lease
-/// expired. One that received its candidate lease before the rollback commits. One that did not
-/// waits for it until [NODE_B] closes the region, and one that finds a version [NODE_A] committed
-/// since the takeover began is refused.
-#[rstest]
-#[case::handoff(TakeoverDelay::Handoff)]
-#[case::candidate_lease(TakeoverDelay::CandidateLease)]
-#[case::reopen(TakeoverDelay::Reopen)]
-#[tokio::test]
-async fn test_takeover_after_its_caller_gave_up(#[case] delay: TakeoverDelay) {
-    let nodes = TwoNodes::new("takeover-caller-gave-up").await;
-    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
-    nodes.write_behind_candidate().await;
-    // The leases granted so far end within 60 seconds.
-    let expired = Instant::now() + Duration::from_secs(90);
-    let deadline = expired + Duration::from_secs(60);
-    a.freeze_lease_clock(expired);
-    a.set_region_role(nodes.region_id, RegionRole::Follower)
-        .unwrap();
-
-    nodes.listener_b.hold_from(1);
-    let reopen = &nodes.listener_b.park_catchup_reopen;
-    let leases = b.inner.workers.granted_leases();
-    let waiting = || leases.is_waiting(nodes.region_id);
-    let delayed = async {
-        match delay {
-            TakeoverDelay::Handoff => {
-                wait_until(waiting).await;
-                nodes.grant_candidate_lease_to_b();
-                wait_until(|| !waiting()).await;
-                nodes.wait_for_held_handoff().await;
-            }
-            TakeoverDelay::CandidateLease => wait_until(waiting).await,
-            TakeoverDelay::Reopen => {
-                reopen.wait_entered().await;
-                nodes.grant_candidate_lease_to_b();
-            }
-        }
-    };
-    match delay {
-        TakeoverDelay::Handoff => nodes.log_store_b.hold_creates(),
-        TakeoverDelay::CandidateLease => {}
-        TakeoverDelay::Reopen => reopen.arm(),
+    for region_id in regions {
+        nodes.region_id = region_id;
+        let region = nodes.region(&b);
+        assert!(!region.manifest_ctx.is_catching_up());
+        assert!(region.is_follower());
+        nodes.assert_nothing_committed_by_b().await;
     }
-    nodes
-        .give_up_catchups(1, vec![nodes.upgrade_request(None)], delayed)
-        .await;
+}
+
+/// A takeover that received no candidate lease before the rollback, after which the metasrv
+/// grants none, waits for it until [NODE_B] closes the region, and commits nothing.
+#[tokio::test]
+async fn test_takeover_without_candidate_lease_waits_after_rollback() {
+    let nodes = TwoNodes::new("takeover-without-candidate-lease").await;
+    nodes.write_behind_candidate().await;
+    let deadline = nodes.demote_a_on_expiry();
+    let takeover = nodes.spawn_upgrade(None);
+    wait_until(|| nodes.is_waiting_for_candidate_lease()).await;
 
     nodes.heartbeat_a(RegionRole::Leader, deadline).await;
-    nodes
-        .write_after_rollback(delay == TakeoverDelay::Reopen)
-        .await;
-    match delay {
-        TakeoverDelay::Handoff => {
-            nodes.log_store_b.release_creates();
-            nodes.assert_committed_and_rows_lost(deadline).await;
-            return;
-        }
-        TakeoverDelay::CandidateLease => {
-            assert!(waiting());
-            nodes.close(b).await;
-            wait_until(|| !waiting()).await;
-        }
-        TakeoverDelay::Reopen => {
-            reopen.release();
-            wait_until(|| !nodes.region(b).manifest_ctx.is_catching_up()).await;
-            assert!(nodes.region(b).is_follower());
-            assert_eq!(
-                nodes.manifest(a).await.manifest_version,
-                nodes.manifest(b).await.manifest_version
-            );
-        }
-    }
+    nodes.write_after_rollback(false).await;
+    assert!(nodes.is_waiting_for_candidate_lease());
+    nodes.close(&nodes.engine_b).await;
+
+    let error = takeover.await.unwrap().unwrap_err();
+    assert_eq!(StatusCode::RegionNotFound, error.status_code(), "{error:?}");
     nodes.assert_nothing_committed_by_b().await;
 }
 
-/// The lease of [NODE_B] expires while a handover nobody waits for runs. The log store refuses
-/// its hand-off, so the handover fails and a retry succeeds under a renewed lease; a handover
-/// that is past its hand-off (`handed_off`) commits without a lease.
+/// A takeover that received its candidate lease before the rollback, but reads the manifest again
+/// only after [NODE_A] committed as the leader again, is refused: it commits only after the
+/// version it began from.
+#[tokio::test]
+async fn test_takeover_refused_after_commit_of_rolled_back_leader() {
+    let nodes = TwoNodes::new("takeover-after-leader-commit").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    nodes.write_behind_candidate().await;
+    let deadline = nodes.demote_a_on_expiry();
+    let reopen = &nodes.listener_b.park_catchup_reopen;
+    reopen.arm();
+    let takeover = nodes.spawn_upgrade(None);
+    reopen.wait_entered().await;
+    nodes.grant_candidate_lease_to_b();
+
+    nodes.heartbeat_a(RegionRole::Leader, deadline).await;
+    nodes.write_after_rollback(true).await;
+    reopen.release();
+
+    let error = takeover.await.unwrap().unwrap_err();
+    assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
+    assert!(nodes.region(b).is_follower());
+    assert_eq!(
+        nodes.manifest(a).await.manifest_version,
+        nodes.manifest(b).await.manifest_version
+    );
+    nodes.assert_nothing_committed_by_b().await;
+}
+
+/// The lease of [NODE_B] expires during a handover. The log store refuses a hand-off then, so the
+/// handover fails, and a retry succeeds under a renewed lease; a handover that is past its
+/// hand-off (`handed_off`) commits without a lease.
 #[rstest]
 #[tokio::test]
 async fn test_handover_after_the_lease_of_its_node_expired(
@@ -1363,12 +1169,8 @@ async fn test_handover_after_the_lease_of_its_node_expired(
     let last = nodes.downgrade_a().await;
     let version = nodes.manifest(a).await.manifest_version;
     nodes.listener_b.hold_from(1);
-    nodes.log_store_b.hold_creates();
-    let request = nodes.upgrade_request(Some(last));
-    nodes
-        .give_up_catchups(1, vec![request], nodes.wait_for_held_handoff())
-        .await;
-    let expired = Instant::now() + Duration::from_secs(90);
+    let handover = nodes.start_held_handover(last).await;
+    let expired = Instant::now() + 2 * LEASE;
 
     let region = nodes.region(b);
     if handed_off {
@@ -1381,234 +1183,154 @@ async fn test_handover_after_the_lease_of_its_node_expired(
             .await
             .unwrap();
         b.freeze_lease_clock(expired);
+        assert!(!handover.is_finished());
         drop(manager);
-        wait_until(|| nodes.region(b).is_writable()).await;
+        handover.await.unwrap().unwrap();
+        assert!(nodes.region(b).is_writable());
         assert_eq!(version + 1, nodes.manifest(b).await.manifest_version);
         return;
     }
     b.freeze_lease_clock(expired);
-    nodes.log_store_b.release_creates();
-    wait_until(|| !b.is_region_catching_up(nodes.region_id)).await;
+    let error = nodes.release_upgrade(handover).await.unwrap_err();
+    assert!(
+        matches!(
+            error.as_any().downcast_ref::<Error>(),
+            Some(Error::HandoffWal { .. })
+        ),
+        "{error:?}"
+    );
     assert!(region.is_follower());
     assert_eq!(version, nodes.manifest(b).await.manifest_version);
 
-    b.renew_node_lease(expired + Duration::from_secs(60));
-    let retried = b.handle_batch_catchup_requests(1, vec![request]).await;
-    retried.unwrap().pop().unwrap().1.unwrap();
+    b.renew_node_lease(expired + LEASE);
+    nodes.spawn_upgrade(Some(last)).await.unwrap().unwrap();
     assert_eq!(version + 1, nodes.manifest(b).await.manifest_version);
 }
 
-// ---- Evidence for the remaining late-commit windows of #10075 ----
-// "Piece 1": a handover commits only with a candidate lease sent after it read the manifest.
-// "Piece 2": the source makes a verified empty commit before it leads again.
-
-/// Fires the hook of a verified empty commit of `region`, a Follower, and returns the result.
-async fn evidence_confirm(region: &MitoRegionRef) -> crate::error::Result<()> {
-    let hook = region.manifest_ctx.commit_catchup(|| false).await?;
-    if let Some(hook) = hook {
-        hook.fire().await;
-    }
-    Ok(())
-}
-
-/// E1. Piece 2 alone: the caller on [NODE_B] still waits, and its handover reads the manifest
-/// only after [NODE_A] confirmed (a verified empty commit) and leads again. [NODE_B] commits on top
-/// of the confirmed version and [NODE_A]'s rows written without the WAL are lost.
+/// [NODE_A] commits an empty edit before it leads again. A handover that read the manifest before
+/// would conflict, but this one reads it afterwards, commits on top of [NODE_A]'s version, and
+/// [NODE_A]'s rows written without the WAL are lost.
 #[tokio::test]
-async fn evidence_e1_confirm_alone_candidate_reads_after_confirm() {
-    let nodes = TwoNodes::new("ev-e1").await;
-    let b = nodes.engine_b.clone();
+async fn test_handover_reads_manifest_after_rolled_back_leader_committed() {
+    let nodes = TwoNodes::new("handover-reads-after-leader-commit").await;
+    let a = &nodes.engine_a;
     nodes.write_behind_candidate().await;
     let last = nodes.downgrade_a().await;
     nodes.listener_b.hold_from(1);
     let reopen = &nodes.listener_b.park_catchup_reopen;
     reopen.arm();
-    let request = nodes.upgrade_request(Some(last));
-    // The caller still waits: the batch future is kept.
-    let caller = tokio::spawn(async move { b.handle_batch_catchup_requests(1, vec![request]).await });
+    let handover = nodes.spawn_upgrade(Some(last));
     reopen.wait_entered().await;
 
-    let region_a = nodes.region(&nodes.engine_a);
-    let before = next_manifest_version(&region_a).await;
-    evidence_confirm(&region_a).await.unwrap();
-    assert_eq!(before, nodes.manifest(&nodes.engine_a).await.manifest_version);
+    let version = next_manifest_version(&nodes.region(a)).await;
+    nodes.commit_empty_edit_on_a().await.unwrap();
+    assert_eq!(version, nodes.manifest(a).await.manifest_version);
     nodes.roll_back_to_a().await;
     nodes.write_after_rollback(false).await;
+    assert!(!handover.is_finished());
     reopen.release();
+    handover.await.unwrap().unwrap();
+
     nodes
-        .assert_committed_and_rows_lost(Instant::now() + Duration::from_secs(60))
+        .assert_committed_and_rows_lost(Instant::now() + LEASE)
         .await;
-    let replies = caller.await.unwrap().unwrap();
-    assert!(replies.iter().all(|(_, r)| r.is_ok()), "{replies:?}");
 }
 
-/// E2. Piece 1's residual: a takeover (which already requires a candidate lease of a heartbeat
-/// sent after it read the manifest) whose lease arrived before the rollback, with its caller still
-/// waiting, commits after [NODE_A] leads again; rows written without the WAL are lost. With
-/// `confirm`, [NODE_A] makes a verified empty commit before it leads again (piece 2), and the
-/// takeover's commit conflicts instead.
+/// A takeover whose candidate lease arrived before the rollback commits after [NODE_A] leads
+/// again, and [NODE_A]'s rows written without the WAL are lost. If [NODE_A] commits an empty edit
+/// before it leads again (`source_commits`), the takeover, which read the manifest before,
+/// conflicts instead and nothing is lost.
 #[rstest]
-#[case::lease_only(false)]
-#[case::lease_and_confirm(true)]
 #[tokio::test]
-async fn evidence_e2_fresh_lease_before_rollback(#[case] confirm: bool) {
-    let nodes = TwoNodes::new("ev-e2").await;
-    let (a, b) = (&nodes.engine_a, nodes.engine_b.clone());
+async fn test_takeover_with_candidate_lease_before_rollback(
+    #[values(false, true)] source_commits: bool,
+) {
+    let nodes = TwoNodes::new("takeover-lease-before-rollback").await;
     nodes.write_behind_candidate().await;
-    let expired = Instant::now() + Duration::from_secs(90);
-    let deadline = expired + Duration::from_secs(60);
-    a.freeze_lease_clock(expired);
-    a.set_region_role(nodes.region_id, RegionRole::Follower)
-        .unwrap();
+    let deadline = nodes.demote_a_on_expiry();
     nodes.listener_b.hold_from(1);
-    let leases = b.inner.workers.granted_leases();
-    let waiting = || leases.is_waiting(nodes.region_id);
-    nodes.log_store_b.hold_creates();
-    let request = nodes.upgrade_request(None);
-    let caller = {
-        let b = b.clone();
-        tokio::spawn(async move { b.handle_batch_catchup_requests(1, vec![request]).await })
-    };
-    wait_until(waiting).await;
-    nodes.grant_candidate_lease_to_b();
-    wait_until(|| !waiting()).await;
-    nodes.wait_for_held_handoff().await;
+    let takeover = nodes.start_held_takeover().await;
 
-    if confirm {
-        evidence_confirm(&nodes.region(a)).await.unwrap();
+    if source_commits {
+        nodes.commit_empty_edit_on_a().await.unwrap();
     }
     nodes.heartbeat_a(RegionRole::Leader, deadline).await;
     nodes.write_after_rollback(false).await;
-    nodes.log_store_b.release_creates();
-    if !confirm {
+    let result = nodes.release_upgrade(takeover).await;
+    if !source_commits {
+        result.unwrap();
         nodes.assert_committed_and_rows_lost(deadline).await;
         return;
     }
-    let replies = caller.await.unwrap().unwrap();
-    let error = replies[0].1.as_ref().unwrap_err();
+    let error = result.unwrap_err();
     assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
-    assert!(nodes.region(&b).is_follower());
+    assert!(nodes.region(&nodes.engine_b).is_follower());
     nodes.assert_nothing_committed_by_b().await;
 }
 
-/// E3. A region of a batch completed (committed, writable) before the handler timed out on
-/// another region; the migration rolls back. Without a confirm, [NODE_A] leads at the manifest it
-/// held and its rows written without the WAL are lost. With `confirm`, [NODE_A]'s verified empty
-/// commit conflicts, so it learns of the commit before it leads.
+/// A handover commits before the migration rolls back, as a region of a batch does whose other
+/// region then exhausts the time of the upgrade. [NODE_A] leads again at the manifest it held, and
+/// its rows written without the WAL are lost. If [NODE_A] commits an empty edit before it leads
+/// again (`source_commits`), that commit conflicts, so it learns of the handover first.
 #[rstest]
-#[case::no_confirm(false)]
-#[case::confirm(true)]
 #[tokio::test]
-async fn evidence_e3_completed_before_timeout(#[case] confirm: bool) {
-    let nodes = TwoNodes::new("ev-e3").await;
-    let b = &nodes.engine_b;
-    nodes.write_behind_candidate().await;
-    let last = nodes.downgrade_a().await;
-    nodes.listener_b.hold_from(1);
-    let replies = b
-        .handle_batch_catchup_requests(1, vec![nodes.upgrade_request(Some(last))])
-        .await
-        .unwrap();
-    assert!(replies[0].1.is_ok(), "{replies:?}");
-    assert!(nodes.region(b).is_writable());
-    if confirm {
-        let error = evidence_confirm(&nodes.region(&nodes.engine_a))
-            .await
-            .unwrap_err();
-        assert!(format!("{error:?}").contains("conflicts"), "{error:?}");
-        return;
-    }
-    nodes.roll_back_to_a().await;
-    nodes.write_after_rollback(false).await;
-    nodes
-        .assert_committed_and_rows_lost(Instant::now() + Duration::from_secs(60))
-        .await;
-}
-
-/// E4. Times one verified empty commit (conditional PUT + LIST) per region on the local fs
-/// object store of [TestEnv], sequentially and with all regions at once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn evidence_e4_verified_empty_commit_time() {
-    const N: u32 = 200;
-    const M: u32 = 1000;
-    let mut env = TestEnv::with_prefix("ev-e4").await.with_node_id(1);
-    let engine = env
-        .create_engine_with_log_store(MitoConfig::default(), new_log_store().await)
-        .await;
-    let mut regions = Vec::new();
-    for i in 0..N + M {
-        let region_id = RegionId::new(1, i);
-        create_leased_region_on(&engine, region_id).await;
-        engine
-            .set_region_role(region_id, RegionRole::Follower)
-            .unwrap();
-        regions.push(engine.get_region(region_id).unwrap());
-    }
-    assert!(regions[0].manifest_ctx.is_conditional_publication());
-    let mut times = Vec::new();
-    for region in &regions[..N as usize] {
-        let start = Instant::now();
-        evidence_confirm(region).await.unwrap();
-        times.push(start.elapsed());
-    }
-    times.sort();
-    let total: Duration = times.iter().sum();
-    println!(
-        "E4 sequential n={N} mean={:?} p50={:?} p99={:?} max={:?}",
-        total / N,
-        times[N as usize / 2],
-        times[N as usize * 99 / 100],
-        times[N as usize - 1]
-    );
-    let start = Instant::now();
-    futures::future::join_all(regions[N as usize..].iter().map(evidence_confirm))
-        .await
-        .into_iter()
-        .for_each(|r| r.unwrap());
-    println!("E4 concurrent n={M} wall={:?}", start.elapsed());
-}
-
-/// E5. The rollback-only variant with today's instruction: at rollback the metasrv sends the
-/// source an upgrade (a catchup with `set_writable`, no entry id, no source, no candidate lease
-/// id) before it reverts the route. After a candidate's commit the first such catchup fails with a
-/// conflict and the next one reopens from the newer manifest; the source then leads and keeps
-/// every row it acknowledges, including those written without the WAL.
-#[tokio::test]
-async fn evidence_e5_rollback_catchup_on_source() {
-    let nodes = TwoNodes::new("ev-e5").await;
+async fn test_handover_committed_before_rollback(#[values(false, true)] source_commits: bool) {
+    let nodes = TwoNodes::new("handover-before-rollback").await;
     let (a, b) = (&nodes.engine_a, &nodes.engine_b);
     nodes.write_behind_candidate().await;
     let last = nodes.downgrade_a().await;
     nodes.listener_b.hold_from(1);
-    let replies = b
-        .handle_batch_catchup_requests(1, vec![nodes.upgrade_request(Some(last))])
-        .await
-        .unwrap();
-    assert!(replies[0].1.is_ok(), "{replies:?}");
-    let source_catchup = || RegionCatchupRequest {
+    nodes.spawn_upgrade(Some(last)).await.unwrap().unwrap();
+    assert_eq!(
+        nodes.manifest(a).await.manifest_version + 1,
+        nodes.manifest(b).await.manifest_version
+    );
+    if source_commits {
+        let error = nodes.commit_empty_edit_on_a().await.unwrap_err();
+        assert!(
+            matches!(error, Error::ManifestVersionConflict { .. }),
+            "{error:?}"
+        );
+        return;
+    }
+    nodes.roll_back_to_a().await;
+    nodes.write_after_rollback(false).await;
+    nodes
+        .assert_committed_and_rows_lost(Instant::now() + LEASE)
+        .await;
+}
+
+/// The catchup that would make [NODE_A], the source of the migration, writable at its rollback:
+/// it names no source and no entry.
+fn source_catchup() -> RegionCatchupRequest {
+    RegionCatchupRequest {
         set_writable: true,
         ..Default::default()
-    };
-    let region_before = nodes.region(a);
-    let start = Instant::now();
-    let first = a
-        .handle_batch_catchup_requests(1, vec![(nodes.region_id, source_catchup())])
-        .await
-        .unwrap();
-    let first_elapsed = start.elapsed();
-    println!(
-        "E5 first catchup on source: ok={} in {first_elapsed:?}, replaced={}",
-        first[0].1.is_ok(),
-        !Arc::ptr_eq(&region_before, &nodes.region(a))
-    );
-    assert!(first[0].1.is_ok(), "{first:?}");
-    assert_eq!(
-        nodes.manifest(b).await.manifest_version + 1,
-        nodes.manifest(a).await.manifest_version
-    );
+    }
+}
+
+/// A handover commits before the migration rolls back, and an ordinary catchup makes [NODE_A]
+/// writable again. The catchup reopens the region at the version of the handover and commits the
+/// next one, so [NODE_A] keeps every row it acknowledges afterwards, with or without the WAL.
+#[tokio::test]
+async fn test_catchup_on_source_after_handover_committed() {
+    let nodes = TwoNodes::new("source-catchup-after-handover").await;
+    let (a, b) = (&nodes.engine_a, &nodes.engine_b);
+    nodes.write_behind_candidate().await;
+    let last = nodes.downgrade_a().await;
+    nodes.listener_b.hold_from(1);
+    nodes.spawn_upgrade(Some(last)).await.unwrap().unwrap();
+    let handed_over = nodes.manifest(b).await.manifest_version;
+
+    let old = nodes.region(a);
+    let catchup = RegionRequest::Catchup(source_catchup());
+    a.handle_request(nodes.region_id, catchup).await.unwrap();
+    assert!(is_replaced(a, &old));
+    assert_eq!(handed_over + 1, nodes.manifest(a).await.manifest_version);
     nodes.close(b).await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    nodes.heartbeat_a(RegionRole::Leader, deadline).await;
+    nodes
+        .heartbeat_a(RegionRole::Leader, Instant::now() + LEASE)
+        .await;
     wait_until(|| !nodes.region(a).version().has_pending_tails()).await;
     assert!(nodes.region(a).is_writable());
     nodes.write_after_rollback(false).await;
@@ -1616,40 +1338,23 @@ async fn evidence_e5_rollback_catchup_on_source() {
     assert_eq!(acknowledged_after_rollback(), nodes.scan(a).await);
 }
 
-/// E6. The rollback-only variant through a catchup, for a source whose lease expired with rows
-/// written without the WAL in its memtable (the takeover path): the catchup reopens the region,
-/// as its memtable is not empty, and the rows are dropped.
+/// An ordinary catchup on [NODE_A] drops the rows it acknowledged without the WAL before its lease
+/// expired, although nobody else committed: the memtable is not empty, so the catchup reopens the
+/// region without it. `test_skip_wal_rows_survive_lease_expiry` shows that a Leader lease alone
+/// keeps them.
 #[tokio::test]
-async fn evidence_e6_rollback_catchup_on_expired_source_with_skip_wal_rows() {
-    let nodes = TwoNodes::new("ev-e6").await;
+async fn test_catchup_on_source_drops_skip_wal_rows() {
+    let nodes = TwoNodes::new("source-catchup-skip-wal-rows").await;
     let a = &nodes.engine_a;
-    let put = RegionRequest::Put(RegionPutRequest {
-        skip_wal: true,
-        rows: Rows {
-            schema: nodes.schema.clone(),
-            rows: build_rows(0, 3),
-        },
-        hint: None,
-        partition_expr_version: None,
-    });
-    a.handle_request(nodes.region_id, put).await.unwrap();
-    let expired = Instant::now() + Duration::from_secs(90);
-    a.freeze_lease_clock(expired);
-    a.set_region_role(nodes.region_id, RegionRole::Follower)
-        .unwrap();
-    let request = RegionCatchupRequest {
-        set_writable: true,
-        ..Default::default()
-    };
-    let replies = a
-        .handle_batch_catchup_requests(1, vec![(nodes.region_id, request)])
-        .await
-        .unwrap();
-    println!("E6 catchup on source: ok={}", replies[0].1.is_ok());
-    nodes
-        .heartbeat_a(RegionRole::Leader, expired + Duration::from_secs(60))
-        .await;
+    nodes.put_skip_wal(a, 0, 3).await;
+    assert_eq!(expected_rows(0, 3, &[]), nodes.scan(a).await);
+    let deadline = nodes.demote_a_on_expiry();
+
+    let old = nodes.region(a);
+    let catchup = RegionRequest::Catchup(source_catchup());
+    a.handle_request(nodes.region_id, catchup).await.unwrap();
+    assert!(is_replaced(a, &old));
+    nodes.heartbeat_a(RegionRole::Leader, deadline).await;
     let rows = nodes.scan(a).await;
-    println!("E6 rows after catchup and Leader lease: {}", rows.len());
     assert!(rows.is_empty(), "{rows:?}");
 }

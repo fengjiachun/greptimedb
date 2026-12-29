@@ -185,7 +185,7 @@ async fn sync_within_timeout(
     .unwrap()
 }
 
-async fn close_region(engine: &MitoEngine, region_id: RegionId) {
+pub(crate) async fn close_region(engine: &MitoEngine, region_id: RegionId) {
     engine
         .handle_request(
             region_id,

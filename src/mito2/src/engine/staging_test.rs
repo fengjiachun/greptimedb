@@ -1545,7 +1545,7 @@ async fn assert_put_rejected(engine: &MitoEngine, region_id: RegionId, schema: &
     assert_eq!(RetryHint::Retryable, err.retry_hint());
 }
 
-async fn put_range_skip_wal(
+pub(crate) async fn put_range_skip_wal(
     engine: &MitoEngine,
     region_id: RegionId,
     schema: &[ColumnSchema],
