@@ -2613,6 +2613,19 @@ mod tests {
             let failed = failed_writes(&ctx).into_iter().filter(|failed| *failed);
             assert_eq!(shared, failed.count());
         }
+
+        // Here the memtable always refuses the shared part, as there is no other.
+        let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
+        let builder = Arc::new(SingleMemtableBuilder(memtable.clone()));
+        let mut ctx = new_write_ctx(&new_region_with(builder, MergeMode::LastRow));
+        let waiters = [0, 1].map(|ts| push_value(&mut ctx, Via::Wal, &[ts], Some(1.0)));
+        ctx.write_mutations(Some(MERGE_ALL)).await;
+        assert_eq!(vec![2], memtable.bulk_writes());
+        drop(ctx);
+        for waiter in waiters {
+            let error = format!("{:?}", waiter.await.unwrap().unwrap_err());
+            assert!(error.contains("injected bulk write failure"), "{error}");
+        }
     }
 
     /// Mutations whose JSON2 values disagree on the type of a path read back the same whether they
@@ -2634,13 +2647,23 @@ mod tests {
         for max_auto_expanded_paths in [None, Some(0), Some(2)] {
             let mut read = Vec::new();
             for merge in [None, Some(MergePolicy::parse("4096:1:json2"))] {
-                let region = new_json2_region(max_auto_expanded_paths);
-                let metadata = region.current().version.metadata.clone();
-                let mut ctx = new_write_ctx(&region);
-                for (i, value) in values.iter().enumerate() {
-                    push_json2(&mut ctx, &metadata, i as i64, value.clone());
-                }
-                ctx.write_mutations(merge).await;
+                let write = async |builder| {
+                    let region = new_json2_region(max_auto_expanded_paths, builder);
+                    let metadata = region.current().version.metadata.clone();
+                    let mut ctx = new_write_ctx(&region);
+                    for (i, value) in values.iter().enumerate() {
+                        push_json2(&mut ctx, &metadata, i as i64, value.clone());
+                    }
+                    ctx.write_mutations(merge).await;
+                    ctx
+                };
+                // Mutations that can't be converted together would be written one by one.
+                let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
+                write(Arc::new(SingleMemtableBuilder(memtable.clone()))).await;
+                let expected = if merge.is_some() { 1 } else { values.len() };
+                assert_eq!(expected, memtable.bulk_writes().len());
+
+                let ctx = write(Arc::new(BulkMemtableBuilder::default())).await;
                 assert_eq!(vec![false; values.len()], failed_writes(&ctx));
                 let mut rows = Vec::new();
                 for batch in merged_batches(&ctx) {
@@ -2657,10 +2680,14 @@ mod tests {
                 read.push(rows);
             }
             assert_eq!(read[0], read[1], "{max_auto_expanded_paths:?}");
+            assert_eq!(values.as_slice(), read[1], "{max_auto_expanded_paths:?}");
         }
     }
 
-    fn new_json2_region(max_auto_expanded_paths: Option<u32>) -> VersionControlRef {
+    fn new_json2_region(
+        max_auto_expanded_paths: Option<u32>,
+        memtables: MemtableBuilderRef,
+    ) -> VersionControlRef {
         use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
         use datatypes::json::JsonSettings;
         use datatypes::types::json_type::JsonObjectType;
@@ -2677,8 +2704,7 @@ mod tests {
             column_id: 100,
         });
         let metadata = Arc::new(builder.build().unwrap());
-        let bulk = Arc::new(BulkMemtableBuilder::default());
-        let mutable = TimePartitions::new(metadata.clone(), bulk, 0, Some(ONE_DAY));
+        let mutable = TimePartitions::new(metadata.clone(), memtables, 0, Some(ONE_DAY));
         let version = VersionBuilder::new(metadata, mutable).build();
         Arc::new(VersionControl::new(version))
     }
