@@ -872,7 +872,13 @@ fn split_mutations(
     min_parts: usize,
 ) -> impl Iterator<Item = SmallVec<[KeyValues; 1]>> {
     // Each join leaves one task less.
-    let mut max_joins = if partitions.can_share_parts() {
+    // Benchmark only: with the variable, each mutation has its own task and part, as on main.
+    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let off = std::env::var("MITO_BENCH_MERGE_OFF").is_ok_and(|off| off == "1");
+        common_telemetry::info!("Benchmark switch, small writes share parts: {}", !off);
+        off
+    });
+    let mut max_joins = if partitions.can_share_parts() && !*OFF {
         mutations.len().saturating_sub(min_parts)
     } else {
         0
