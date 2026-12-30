@@ -2054,7 +2054,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "toml 0.8.23",
- "tonic 0.14.2",
+ "tonic 0.14.4",
  "tracing-appender",
 ]
 
