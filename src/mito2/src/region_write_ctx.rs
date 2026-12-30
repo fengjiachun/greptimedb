@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{iter, mem};
+use std::sync::{Arc, LazyLock};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
 use common_telemetry::error;
@@ -442,7 +442,7 @@ impl RegionWriteCtx {
             self.write_in_sequence_order().await;
         } else {
             self.write_converted();
-            self.write_mutations().await;
+            self.write_mutations(*MERGE_POLICY).await;
             self.write_bulk().await;
         }
         if let (Some(written_bytes), Some(prev_decoded_bytes)) =
@@ -530,19 +530,8 @@ impl RegionWriteCtx {
             for group in group_writes(writes, mutable.partitions(), MAX_SHARED_BYTES) {
                 match group {
                     Group::Mutations(group, _) => {
-                        if group.len() > 1
-                            && let Some(result) = mutable.partitions().write_shared(&group)
-                        {
-                            // Don't write the mutations again after an error. The memtable may
-                            // already have the part, so its rows would be there twice.
-                            let result = result.map(|_| 0).map_err(Arc::new);
-                            results.extend(iter::repeat_n(result, group.len()));
-                        } else {
-                            // If the mutations can't be converted together, nothing is written
-                            // yet. Alone, each of them gets its own result.
-                            let write_one = |kvs| mutable.write(&kvs).map(|_| 0).map_err(Arc::new);
-                            results.extend(group.into_iter().map(write_one));
-                        }
+                        let written = write_group(mutable.partitions(), group);
+                        results.extend(written.into_iter().map(|result| result.map(|_| 0)));
                     }
                     Group::Bulk(part) => {
                         let num_rows = part.num_rows();
@@ -581,8 +570,9 @@ impl RegionWriteCtx {
         }
     }
 
-    /// Consumes mutations and writes them into mutable memtables.
-    async fn write_mutations(&mut self) {
+    /// Consumes mutations and writes them into mutable memtables. With a policy, small mutations
+    /// share parts.
+    async fn write_mutations(&mut self, merge: Option<MergePolicy>) {
         debug_assert_eq!(self.wal_notifiers.len(), self.wal_entry.mutations.len());
 
         if self.failed {
@@ -602,6 +592,38 @@ impl RegionWriteCtx {
         if mutations.len() == 1 {
             if let Err(err) = mutable_memtable.write(&mutations[0].1) {
                 mutations[0].0.err = Some(Arc::new(err));
+            }
+        } else if let Some(merge) = merge {
+            let partitions = mutable_memtable.partitions();
+            let can_share =
+                partitions.can_share_parts() || (merge.json2 && partitions.uses_bulk_parts());
+            let num_rows = mutations.iter().map(|(_, kvs)| kvs.num_rows()).sum();
+            let max_rows = merge.group_rows(num_rows);
+            let (notifiers, writes): (Vec<_>, Vec<_>) = mutations
+                .into_iter()
+                .map(|(notify, kvs)| (notify, Write::Mutation(kvs)))
+                .unzip();
+            let mut notifiers = notifiers.into_iter();
+            let mut tasks = FuturesUnordered::new();
+            for group in group_writes_by(writes, partitions, can_share, max_rows, MAX_SHARED_BYTES)
+            {
+                let Group::Mutations(group, _) = group else {
+                    unreachable!("bulk writes are not among the mutations");
+                };
+                let notifiers = notifiers.by_ref().take(group.len()).collect::<Vec<_>>();
+                let mutable = mutable_memtable.clone();
+                let task = common_runtime::spawn_blocking_global(move || {
+                    write_group(mutable.partitions(), group)
+                });
+                tasks.push(async move { (notifiers, task.await) });
+            }
+
+            while let Some((notifiers, results)) = tasks.next().await {
+                for (notify, result) in notifiers.into_iter().zip(results.unwrap()) {
+                    if let Err(err) = result {
+                        notify.err = Some(err);
+                    }
+                }
             }
         } else {
             let mut tasks = FuturesUnordered::new();
@@ -747,6 +769,62 @@ fn take_mutations<'a>(
         .filter_map(|(mutation, notify)| Some((notify, KeyValues::new(metadata, mutation)?)))
 }
 
+/// Prototype only: how [RegionWriteCtx::write_mutations] merges small mutations.
+#[derive(Debug, Clone, Copy)]
+struct MergePolicy {
+    /// A group takes no more mutations once it has an equal share of the rows for every CPU, but
+    /// not below `min_rows` and not above `max_rows`.
+    min_rows: usize,
+    max_rows: usize,
+    /// Whether mutations with a JSON2 column can share a part.
+    json2: bool,
+}
+
+impl MergePolicy {
+    /// Parses `<min rows>:<max rows>[:json2]`.
+    fn parse(text: &str) -> MergePolicy {
+        let mut fields = text.split(':');
+        let mut rows = || fields.next().unwrap().parse().unwrap();
+        MergePolicy {
+            min_rows: rows(),
+            max_rows: rows(),
+            json2: fields.next() == Some("json2"),
+        }
+    }
+
+    /// Returns the row count at which a group is full.
+    fn group_rows(&self, num_rows: usize) -> usize {
+        let share = num_rows.div_ceil(common_stat::get_total_cpu_cores().max(1));
+        share.clamp(self.min_rows, self.max_rows)
+    }
+}
+
+/// Prototype only: without the variable, each mutation is converted on its own as before.
+static MERGE_POLICY: LazyLock<Option<MergePolicy>> = LazyLock::new(|| {
+    let policy = std::env::var("MITO_PROTO_MERGE_WRITES").ok()?;
+    let policy = (!policy.is_empty()).then(|| MergePolicy::parse(&policy));
+    common_telemetry::info!("Prototype merge policy: {policy:?}");
+    policy
+});
+
+/// Writes a group of mutations and returns the result of each.
+fn write_group(
+    partitions: &TimePartitions,
+    group: SmallVec<[KeyValues; 1]>,
+) -> Vec<Result<(), Arc<Error>>> {
+    if group.len() > 1
+        && let Some(result) = partitions.write_shared(&group)
+    {
+        // Don't write the mutations again after an error. The memtable may already have the part,
+        // so its rows would be there twice.
+        return vec![result.map_err(Arc::new); group.len()];
+    }
+    // If the mutations can't be converted together, nothing is written yet. Alone, each of them
+    // gets its own result.
+    let write_one = |kvs| partitions.write(kvs).map_err(Arc::new);
+    group.iter().map(write_one).collect()
+}
+
 enum Write {
     Mutation(KeyValues),
     Bulk(BulkPart),
@@ -778,7 +856,23 @@ fn group_writes(
     partitions: &TimePartitions,
     max_shared_bytes: usize,
 ) -> impl Iterator<Item = Group> {
-    let can_share = partitions.can_share_parts();
+    group_writes_by(
+        writes,
+        partitions,
+        partitions.can_share_parts(),
+        UNORDERED_COMPACT_THRESHOLD,
+        max_shared_bytes,
+    )
+}
+
+/// Does what [group_writes] does with other limits.
+fn group_writes_by(
+    writes: Vec<Write>,
+    partitions: &TimePartitions,
+    can_share: bool,
+    max_shared_rows: usize,
+    max_shared_bytes: usize,
+) -> impl Iterator<Item = Group> {
     let to_group = move |write| match write {
         Write::Mutation(kvs) => {
             let num_rows = kvs.num_rows();
@@ -797,7 +891,7 @@ fn group_writes(
         if let Group::Mutations(mutations, Some(size)) = &mut group
             && let Group::Mutations(next_mutations, Some(next_size)) = &mut next
             && size.partition == next_size.partition
-            && size.num_rows < UNORDERED_COMPACT_THRESHOLD
+            && size.num_rows < max_shared_rows
             && size.num_bytes + next_size.num_bytes <= max_shared_bytes
         {
             mutations.append(next_mutations);
@@ -1027,6 +1121,7 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -2417,6 +2512,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    const MERGE_ALL: MergePolicy = MergePolicy {
+        min_rows: UNORDERED_COMPACT_THRESHOLD,
+        max_rows: UNORDERED_COMPACT_THRESHOLD,
+        json2: false,
+    };
+
+    fn failed_writes(ctx: &RegionWriteCtx) -> Vec<bool> {
+        let skip_wal = ctx.memtable_mutations.iter().map(|(_, notify)| notify);
+        let notifiers = ctx.wal_notifiers.iter().chain(skip_wal);
+        notifiers.map(|notify| notify.err.is_some()).collect()
+    }
+
+    /// Without the object store WAL, a mutation that can't be converted, or whose timestamp no time
+    /// partition holds, also fails alone, with and without merging.
+    #[tokio::test]
+    async fn test_failed_mutation_leaves_the_others_it_would_share_a_part_with() {
+        for merge in [None, Some(MERGE_ALL)] {
+            for failed in 0..5 {
+                for is_broken in [true, false] {
+                    let builder = Arc::new(BulkMemtableBuilder::default());
+                    let region = new_region_with(builder, MergeMode::LastRow);
+                    let mut ctx = new_write_ctx(&region);
+                    let mut waiters = Vec::new();
+                    for i in 0..5 {
+                        // No time partition can hold the largest timestamp.
+                        let is_max = i == failed && !is_broken;
+                        let ts = i64::MAX - i64::from(!is_max) * (i + 1);
+                        waiters.push(push_value(&mut ctx, Via::Wal, &[ts], Some(1.0)));
+                        if i == failed && is_broken {
+                            break_last_mutation(&mut ctx);
+                        }
+                    }
+                    waiters.push(push_value(&mut ctx, Via::SkipWal, &[0], Some(1.0)));
+                    ctx.write_mutations(merge).await;
+                    let expected = (0..6).map(|i| i == failed).collect::<Vec<_>>();
+                    assert_eq!(expected, failed_writes(&ctx), "{merge:?}, {is_broken}");
+                    assert_eq!(5, region.current().version.memtables.num_rows());
+                    assert_eq!(6, ctx.put_num);
+                }
+            }
+        }
+    }
+
+    /// Small mutations next to each other enter the memtable as one part, and are not written again
+    /// after the memtable refused it.
+    #[tokio::test]
+    async fn test_mutations_that_share_a_part_are_written_once() {
+        let many = (0..UNORDERED_PART_THRESHOLD as i64).collect::<Vec<_>>();
+        for (merge, expected) in [
+            (None, vec![1, 2, 3, 1027, 1028, 1029]),
+            // The first two mutations and the last two share a part.
+            (Some(MERGE_ALL), vec![2, 3, 1027, 1029]),
+        ] {
+            let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
+            let builder = Arc::new(SingleMemtableBuilder(memtable.clone()));
+            let mut ctx = new_write_ctx(&new_region_with(builder, MergeMode::LastRow));
+            let _waiters = [&[0][..], &[1], &[DAY], &many, &[0], &[0]]
+                .map(|ts| push_value(&mut ctx, Via::Wal, ts, Some(1.0)));
+            ctx.write_mutations(merge).await;
+            // The parts enter the memtable in any order, and it refuses the first one.
+            let refused = memtable.bulk_writes()[0];
+            let mut written = memtable.bulk_writes();
+            written.sort_unstable();
+            assert_eq!(expected, written);
+            let shared = match refused {
+                2 if merge.is_some() => 2,
+                1029 if merge.is_some() => 2,
+                _ => 1,
+            };
+            let failed = failed_writes(&ctx).into_iter().filter(|failed| *failed);
+            assert_eq!(shared, failed.count());
+        }
+    }
+
+    #[test]
+    fn test_merge_policy_splits_rows_over_the_cpus() {
+        let policy = MergePolicy::parse("256:4096:json2");
+        assert!(policy.json2);
+        let cpus = common_stat::get_total_cpu_cores().max(1);
+        assert_eq!(256, policy.group_rows(0));
+        assert_eq!(1000, policy.group_rows(1000 * cpus));
+        assert_eq!(4096, policy.group_rows(1 << 30));
+        assert!(!MergePolicy::parse("4096:4096").json2);
     }
 
     /// Rows far apart must not create the time partitions between them.
