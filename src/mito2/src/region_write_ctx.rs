@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::mem;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
@@ -598,15 +598,16 @@ impl RegionWriteCtx {
             let can_share =
                 partitions.can_share_parts() || (merge.json2 && partitions.uses_bulk_parts());
             let num_rows = mutations.iter().map(|(_, kvs)| kvs.num_rows()).sum();
-            let max_rows = merge.group_rows(num_rows);
+            let writing = WritingRegion::new();
+            let max_rows = merge.group_rows(num_rows, writing.num_regions);
+            let is_full = move |rows: usize, next: usize| rows + next > max_rows;
             let (notifiers, writes): (Vec<_>, Vec<_>) = mutations
                 .into_iter()
                 .map(|(notify, kvs)| (notify, Write::Mutation(kvs)))
                 .unzip();
             let mut notifiers = notifiers.into_iter();
             let mut tasks = FuturesUnordered::new();
-            for group in group_writes_by(writes, partitions, can_share, max_rows, MAX_SHARED_BYTES)
-            {
+            for group in group_writes_by(writes, partitions, can_share, is_full, MAX_SHARED_BYTES) {
                 let Group::Mutations(group, _) = group else {
                     unreachable!("bulk writes are not among the mutations");
                 };
@@ -772,29 +773,55 @@ fn take_mutations<'a>(
 /// Prototype only: how [RegionWriteCtx::write_mutations] merges small mutations.
 #[derive(Debug, Clone, Copy)]
 struct MergePolicy {
-    /// A group takes no more mutations once it has an equal share of the rows for every CPU, but
-    /// not below `min_rows` and not above `max_rows`.
+    /// A group has at most an equal share of the rows for every CPU, but this limit is not below
+    /// `min_rows` and not above `max_rows`.
     min_rows: usize,
     max_rows: usize,
     /// Whether mutations with a JSON2 column can share a part.
     json2: bool,
+    /// Whether the regions that write mutations at the moment divide the CPUs among them.
+    divide: bool,
+}
+
+/// Prototype only: number of regions that write mutations at the moment.
+static WRITING_REGIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a region in [WRITING_REGIONS] until it is dropped.
+struct WritingRegion {
+    /// Number of regions when this one started, with this one.
+    num_regions: usize,
+}
+
+impl WritingRegion {
+    fn new() -> WritingRegion {
+        let num_regions = WRITING_REGIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        WritingRegion { num_regions }
+    }
+}
+
+impl Drop for WritingRegion {
+    fn drop(&mut self) {
+        WRITING_REGIONS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl MergePolicy {
-    /// Parses `<min rows>:<max rows>[:json2]`.
+    /// Parses `<min rows>:<max rows>[:json2][:divide]`.
     fn parse(text: &str) -> MergePolicy {
-        let mut fields = text.split(':');
-        let mut rows = || fields.next().unwrap().parse().unwrap();
+        let fields = text.split(':').collect::<Vec<_>>();
         MergePolicy {
-            min_rows: rows(),
-            max_rows: rows(),
-            json2: fields.next() == Some("json2"),
+            min_rows: fields[0].parse().unwrap(),
+            max_rows: fields[1].parse().unwrap(),
+            json2: fields.contains(&"json2"),
+            divide: fields.contains(&"divide"),
         }
     }
 
-    /// Returns the row count at which a group is full.
-    fn group_rows(&self, num_rows: usize) -> usize {
-        let share = num_rows.div_ceil(common_stat::get_total_cpu_cores().max(1));
+    /// Returns the most rows of a group if `num_regions` regions write mutations and this one
+    /// writes `num_rows` rows.
+    fn group_rows(&self, num_rows: usize, num_regions: usize) -> usize {
+        let num_regions = if self.divide { num_regions } else { 1 };
+        let share = (num_rows * num_regions).div_ceil(common_stat::get_total_cpu_cores().max(1));
         share.clamp(self.min_rows, self.max_rows)
     }
 }
@@ -860,23 +887,24 @@ fn group_writes(
         writes,
         partitions,
         partitions.can_share_parts(),
-        UNORDERED_COMPACT_THRESHOLD,
+        |rows, _| rows >= UNORDERED_COMPACT_THRESHOLD,
         max_shared_bytes,
     )
 }
 
-/// Does what [group_writes] does with other limits.
+/// Does what [group_writes] does with other limits. `is_full` gets the rows of a group and of the
+/// mutation after it.
 fn group_writes_by(
     writes: Vec<Write>,
     partitions: &TimePartitions,
     can_share: bool,
-    max_shared_rows: usize,
+    is_full: impl Fn(usize, usize) -> bool,
     max_shared_bytes: usize,
 ) -> impl Iterator<Item = Group> {
     let to_group = move |write| match write {
         Write::Mutation(kvs) => {
             let num_rows = kvs.num_rows();
-            let is_small = can_share && num_rows < max_shared_rows.min(UNORDERED_PART_THRESHOLD);
+            let is_small = can_share && num_rows < UNORDERED_PART_THRESHOLD;
             let partition = is_small.then(|| partitions.partition_of(&kvs)).flatten();
             let size = partition.map(|partition| GroupSize {
                 partition,
@@ -891,7 +919,7 @@ fn group_writes_by(
         if let Group::Mutations(mutations, Some(size)) = &mut group
             && let Group::Mutations(next_mutations, Some(next_size)) = &mut next
             && size.partition == next_size.partition
-            && size.num_rows < max_shared_rows
+            && !is_full(size.num_rows, next_size.num_rows)
             && size.num_bytes + next_size.num_bytes <= max_shared_bytes
         {
             mutations.append(next_mutations);
@@ -2518,6 +2546,7 @@ mod tests {
         min_rows: UNORDERED_COMPACT_THRESHOLD,
         max_rows: UNORDERED_COMPACT_THRESHOLD,
         json2: false,
+        divide: false,
     };
 
     fn failed_writes(ctx: &RegionWriteCtx) -> Vec<bool> {
@@ -2704,13 +2733,16 @@ mod tests {
 
     #[test]
     fn test_merge_policy_splits_rows_over_the_cpus() {
-        let policy = MergePolicy::parse("256:4096:json2");
-        assert!(policy.json2);
         let cpus = common_stat::get_total_cpu_cores().max(1);
-        assert_eq!(256, policy.group_rows(0));
-        assert_eq!(1000, policy.group_rows(1000 * cpus));
-        assert_eq!(4096, policy.group_rows(1 << 30));
-        assert!(!MergePolicy::parse("4096:4096").json2);
+        let policy = MergePolicy::parse("32:256:json2:divide");
+        assert!(policy.json2);
+        assert_eq!(32, policy.group_rows(0, 1));
+        assert_eq!(100, policy.group_rows(100 * cpus, 1));
+        assert_eq!(200, policy.group_rows(100 * cpus, 2));
+        assert_eq!(256, policy.group_rows(1 << 30, 1));
+        let policy = MergePolicy::parse("32:256");
+        assert!(!policy.json2);
+        assert_eq!(100, policy.group_rows(100 * cpus, 2));
     }
 
     /// Rows far apart must not create the time partitions between them.
