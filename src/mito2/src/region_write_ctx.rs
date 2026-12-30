@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::mem;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
@@ -162,6 +162,7 @@ pub(crate) struct RegionWriteCtx {
     /// The region and its Leader deadline when the write was prepared, if the write needs a
     /// lease.
     pub(crate) lease: Option<(MitoRegionRef, u64)>,
+    _in_flight: CtxInFlight,
 }
 
 impl RegionWriteCtx {
@@ -202,6 +203,7 @@ impl RegionWriteCtx {
             bulk_parts: vec![],
             written_bytes,
             lease: None,
+            _in_flight: CtxInFlight::new(),
         }
     }
 
@@ -601,7 +603,10 @@ impl RegionWriteCtx {
                 .iter()
                 .map(|(_, kvs)| kvs.num_rows())
                 .sum::<usize>();
-            let max_rows = merge.max_rows.min(num_rows / merge.min_parts);
+            let min_parts = merge
+                .min_parts
+                .div_ceil(CTXS_IN_FLIGHT.load(Ordering::Relaxed));
+            let max_rows = merge.max_rows.min(num_rows / min_parts);
             let is_full = move |rows: usize, next: usize| rows + next > max_rows;
             let (notifiers, writes): (Vec<_>, Vec<_>) = mutations
                 .into_iter()
@@ -777,11 +782,31 @@ fn take_mutations<'a>(
 struct MergePolicy {
     /// The most rows of a part that mutations share.
     max_rows: usize,
-    /// The fewest parts a region makes of its mutations if it has as many, so that they can still
-    /// be converted in parallel.
+    /// The fewest parts a region makes of its mutations if it has as many and no other region has
+    /// writes in flight, so that they can still be converted in parallel. Other regions already
+    /// use the CPUs, so the regions with writes in flight divide this number among them.
     min_parts: usize,
     /// Whether mutations with a JSON2 column can share a part.
     json2: bool,
+}
+
+/// Prototype only: number of [RegionWriteCtx]s that have not been dropped.
+static CTXS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a context in [CTXS_IN_FLIGHT].
+struct CtxInFlight;
+
+impl CtxInFlight {
+    fn new() -> CtxInFlight {
+        CTXS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        CtxInFlight
+    }
+}
+
+impl Drop for CtxInFlight {
+    fn drop(&mut self) {
+        CTXS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl MergePolicy {
@@ -2704,18 +2729,27 @@ mod tests {
         );
     }
 
-    /// A region with few mutations still converts them in parallel, and a part has few rows.
+    /// A region with few mutations still converts them in parallel, unless other regions have
+    /// writes in flight, and a part has few rows.
     #[tokio::test]
     async fn test_merged_mutations_keep_the_fewest_parts() {
-        for (num_mutations, num_rows, expected) in [
-            (4, 50, 4),
-            (7, 50, 7),
-            (8, 50, 4),
-            (32, 31, 4),
-            (80, 31, 10),
-            (32, 250, 32),
-            (4, 300, 4),
+        for (num_others, num_mutations, num_rows, expected) in [
+            (0, 4, 50, 4),
+            (0, 7, 50, 7),
+            (0, 8, 50, 4),
+            (0, 32, 31, 4),
+            (0, 80, 31, 10),
+            (0, 32, 250, 32),
+            (0, 4, 300, 4),
+            (1, 4, 50, 2),
+            (7, 4, 50, 1),
+            (7, 32, 250, 32),
         ] {
+            let region =
+                new_region_with(Arc::new(BulkMemtableBuilder::default()), MergeMode::LastRow);
+            let _others = (0..num_others)
+                .map(|_| new_write_ctx(&region))
+                .collect::<Vec<_>>();
             let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
             let builder = Arc::new(SingleMemtableBuilder(memtable.clone()));
             let mut ctx = new_write_ctx(&new_region_with(builder, MergeMode::LastRow));
@@ -2725,7 +2759,10 @@ mod tests {
                 .collect::<Vec<_>>();
             ctx.write_mutations(Some(MergePolicy::parse("256:4"))).await;
             let num_parts = memtable.bulk_writes().len();
-            assert_eq!(expected, num_parts, "{num_mutations} of {num_rows} rows");
+            assert_eq!(
+                expected, num_parts,
+                "{num_mutations} of {num_rows} rows, {num_others} others"
+            );
         }
     }
 
