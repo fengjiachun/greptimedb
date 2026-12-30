@@ -190,7 +190,10 @@ impl Run {
         let n = |i: usize| f[i].parse::<usize>().unwrap();
         assert!(
             ["R", "D", "E"].contains(&f[0])
-                && ["original", "english", "metric", "skewed"].contains(&f[1])
+                && [
+                    "original", "english", "metric", "skewed", "busy", "widebusy"
+                ]
+                .contains(&f[1])
         );
         Run {
             text: text.to_string(),
@@ -420,7 +423,7 @@ impl Run {
     }
 
     fn is_metric(&self) -> bool {
-        self.data == "metric" || self.data == "skewed"
+        ["metric", "skewed", "busy"].contains(&self.data.as_str())
     }
 
     fn ddl(&self) -> String {
@@ -957,10 +960,26 @@ fn generate(run: &Run, threads: usize) -> Vec<Bytes> {
                             rows,
                             scrapes,
                             (run.data == "skewed").then_some(run.batch),
+                            // Requests of the busy region 0 alternate with single rows for the
+                            // others. The rows of the result count a single row as a batch.
+                            (run.data == "busy").then_some((index % 2) * (1 + index / 2 % 7)),
                             &mut rng,
                         )
                     } else {
-                        agent_rows(rows, (run.data == "english").then_some(words), &mut rng)
+                        // Like `busy`, with rows of the agent table.
+                        let region = (index % 2) * (1 + index / 2 % 7);
+                        let is_busy = run.data == "widebusy";
+                        let rows = match is_busy && region > 0 {
+                            true => rows.start..rows.start + 1,
+                            false => rows,
+                        };
+                        let width = WINDOW / run.regions as i64;
+                        let window = match is_busy {
+                            true => region as i64 * width..(region as i64 + 1) * width,
+                            false => 0..WINDOW,
+                        };
+                        let words = (run.data == "english").then_some(words);
+                        agent_rows(rows, words, window, &mut rng)
                     };
                     *frame = encode(rows).into();
                 }
@@ -1017,8 +1036,13 @@ fn metric_rows(
     range: std::ops::Range<usize>,
     scrapes: &[Vec<u32>],
     skewed_batch: Option<usize>,
+    region: Option<usize>,
     rng: &mut StdRng,
 ) -> Rows {
+    let range = match region {
+        Some(1..) => range.start..range.start + 1,
+        _ => range,
+    };
     let regions = ["us-east-1", "us-west-2", "eu-central-1", "ap-southeast-1"];
     let states = ["user", "system", "idle", "iowait", "irq"];
     let rows = range.map(|n| {
@@ -1026,9 +1050,10 @@ fn metric_rows(
         let hash = (series as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
         let source = format!(
             "{}-host-{series:05}.{}.service-{}.cpu_{}",
-            match skewed_batch {
-                None => series % 8,
-                Some(batch) => Some(n % batch).filter(|slot| *slot < 8).unwrap_or(0),
+            match (region, skewed_batch) {
+                (Some(region), _) => region,
+                (None, None) => series % 8,
+                (None, Some(batch)) => Some(n % batch).filter(|slot| *slot < 8).unwrap_or(0),
             },
             regions[series % 4],
             hash % 40,
@@ -1059,7 +1084,12 @@ fn metric_rows(
     }
 }
 
-fn agent_rows(range: std::ops::Range<usize>, words: Option<&Words>, rng: &mut StdRng) -> Rows {
+fn agent_rows(
+    range: std::ops::Range<usize>,
+    words: Option<&Words>,
+    window: std::ops::Range<i64>,
+    rng: &mut StdRng,
+) -> Rows {
     let schema = AGENT_COLUMNS
         .iter()
         .map(|(name, _, datatype)| {
@@ -1139,7 +1169,7 @@ fn agent_rows(range: std::ops::Range<usize>, words: Option<&Words>, rng: &mut St
         let (input_tokens, output_tokens) = (tokens(), tokens());
         row(vec![
             Some(ValueData::TimestampMillisecondValue(
-                T0 + rng.random_range(0..WINDOW),
+                T0 + rng.random_range(window.clone()),
             )),
             Some(ValueData::DateValue((T0 / 86_400_000) as i32)),
             text(format!("bn-trace-{n:012}")),
