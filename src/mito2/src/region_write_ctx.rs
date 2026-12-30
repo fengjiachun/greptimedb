@@ -876,7 +876,7 @@ fn group_writes_by(
     let to_group = move |write| match write {
         Write::Mutation(kvs) => {
             let num_rows = kvs.num_rows();
-            let is_small = can_share && num_rows < UNORDERED_PART_THRESHOLD;
+            let is_small = can_share && num_rows < max_shared_rows.min(UNORDERED_PART_THRESHOLD);
             let partition = is_small.then(|| partitions.partition_of(&kvs)).flatten();
             let size = partition.map(|partition| GroupSize {
                 partition,
@@ -2586,6 +2586,120 @@ mod tests {
             let failed = failed_writes(&ctx).into_iter().filter(|failed| *failed);
             assert_eq!(shared, failed.count());
         }
+    }
+
+    /// Mutations whose JSON2 values disagree on the type of a path read back the same whether they
+    /// share a part or not.
+    #[tokio::test]
+    async fn test_json2_values_of_merged_mutations() {
+        use datatypes::vectors::json::array::JsonArray;
+        use serde_json::json;
+
+        let values = [
+            json!({"a": 1, "c": {"d": true}}),
+            json!({"a": "x", "b": 1}),
+            json!({"a": 1.5, "c": {"d": 7}}),
+            json!({"b": [1, "y"]}),
+            json!({"a": {"e": null}, "c": "z"}),
+            json!({}),
+            json!({"a": 18446744073709551615u64}),
+        ];
+        for max_auto_expanded_paths in [None, Some(0), Some(2)] {
+            let mut read = Vec::new();
+            for merge in [None, Some(MergePolicy::parse("4096:4096:json2"))] {
+                let region = new_json2_region(max_auto_expanded_paths);
+                let metadata = region.current().version.metadata.clone();
+                let mut ctx = new_write_ctx(&region);
+                for (i, value) in values.iter().enumerate() {
+                    push_json2(&mut ctx, &metadata, i as i64, value.clone());
+                }
+                ctx.write_mutations(merge).await;
+                assert_eq!(vec![false; values.len()], failed_writes(&ctx));
+                let mut rows = Vec::new();
+                for batch in merged_batches(&ctx) {
+                    let schema = batch.schema();
+                    let index = schema.index_of("j").unwrap();
+                    let json = JsonArray::from(batch.column(index));
+                    let json = json
+                        .project_to_v2(schema.field(index), &DataType::Binary)
+                        .unwrap();
+                    let json = JsonArray::from(&json);
+                    rows.extend((0..batch.num_rows()).map(|i| json.try_get_value(i).unwrap()));
+                }
+                assert_eq!(values.len(), rows.len());
+                read.push(rows);
+            }
+            assert_eq!(read[0], read[1], "{max_auto_expanded_paths:?}");
+        }
+    }
+
+    fn new_json2_region(max_auto_expanded_paths: Option<u32>) -> VersionControlRef {
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::json::JsonSettings;
+        use datatypes::types::json_type::JsonObjectType;
+
+        let settings = JsonSettings::try_new(vec![], max_auto_expanded_paths).unwrap();
+        let json = ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new()));
+        let mut column_schema = ColumnSchema::new("j", json, true);
+        let extension = Json2ExtensionType::new(Arc::new(JsonMetadata::new(settings)));
+        column_schema.with_extension_type(&extension);
+        let mut builder = RegionMetadataBuilder::from_existing((*metadata_for_test()).clone());
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema,
+            semantic_type: SemanticType::Field,
+            column_id: 100,
+        });
+        let metadata = Arc::new(builder.build().unwrap());
+        let bulk = Arc::new(BulkMemtableBuilder::default());
+        let mutable = TimePartitions::new(metadata.clone(), bulk, 0, Some(ONE_DAY));
+        let version = VersionBuilder::new(metadata, mutable).build();
+        Arc::new(VersionControl::new(version))
+    }
+
+    fn push_json2(
+        ctx: &mut RegionWriteCtx,
+        metadata: &RegionMetadataRef,
+        ts: i64,
+        value: serde_json::Value,
+    ) {
+        use api::v1::column_data_type_extension::TypeExt;
+        use api::v1::value::ValueData;
+        use api::v1::{ColumnDataType, ColumnDataTypeExtension, JsonNativeTypeExtension, Value};
+
+        let kvs = build_key_values_with_ts_seq_values(
+            &metadata_for_test(),
+            "a".into(),
+            0,
+            iter::once(ts),
+            iter::once(Some(1.0)),
+            0,
+        );
+        let mut rows = kvs.mutation.rows.unwrap();
+        rows.schema.push(api::v1::ColumnSchema {
+            column_name: "j".to_string(),
+            datatype: ColumnDataType::Json as i32,
+            semantic_type: SemanticType::Field as i32,
+            datatype_extension: Some(ColumnDataTypeExtension {
+                type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                    datatype: ColumnDataType::Json as i32,
+                    datatype_extension: None,
+                }))),
+            }),
+            ..Default::default()
+        });
+        let value = api::helper::encode_json_value(value.into());
+        rows.rows[0].values.push(Value {
+            value_data: Some(ValueData::JsonValue(value)),
+        });
+        assert!(metadata.column_by_name("j").is_some());
+        ctx.push_mutation(
+            OpType::Put as i32,
+            Some(rows),
+            None,
+            OptionOutputTx::none(),
+            None,
+            false,
+        );
     }
 
     #[test]
