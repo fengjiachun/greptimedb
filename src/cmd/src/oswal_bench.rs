@@ -189,7 +189,8 @@ impl Run {
         let f: Vec<_> = text.split(':').collect();
         let n = |i: usize| f[i].parse::<usize>().unwrap();
         assert!(
-            ["R", "D", "E"].contains(&f[0]) && ["original", "english", "metric"].contains(&f[1])
+            ["R", "D", "E"].contains(&f[0])
+                && ["original", "english", "metric", "skewed"].contains(&f[1])
         );
         Run {
             text: text.to_string(),
@@ -318,7 +319,7 @@ impl Run {
             let endpoint = Endpoint::from_static("http://127.0.0.1:5001");
             channels.push(endpoint.connect().await.unwrap());
         }
-        let regions = if self.data == "metric" {
+        let regions = if self.is_metric() {
             0
         } else {
             self.regions as i64
@@ -418,8 +419,12 @@ impl Run {
         json!({"acknowledged": replies.len(), "lost": lost, "found": found.len()})
     }
 
+    fn is_metric(&self) -> bool {
+        self.data == "metric" || self.data == "skewed"
+    }
+
     fn ddl(&self) -> String {
-        if self.data == "metric" {
+        if self.is_metric() {
             let partitions = if self.regions == 1 {
                 String::new()
             } else {
@@ -509,6 +514,12 @@ impl Server {
                 "durable"
             };
             set("WAL__ACK_MODE", ack_mode.into());
+            // `MAX_BATCH_BYTES=512KB,...`
+            let options = std::env::var("OSWAL_BENCH_WAL_OPTIONS").unwrap_or_default();
+            for option in options.split(',').filter(|option| !option.is_empty()) {
+                let (name, value) = option.split_once('=').unwrap();
+                set(&format!("WAL__{name}"), value.into());
+            }
         } else {
             set("WAL__PROVIDER", "raft_engine".into());
             set("WAL__SYNC_WRITE", "true".into());
@@ -920,7 +931,7 @@ fn generate(run: &Run, threads: usize) -> Vec<Bytes> {
     let count = run.rows / run.batch;
     let words = Words::new();
     // Every scrape writes all series once, in its own order.
-    let scrapes: Vec<Vec<u32>> = if run.data == "metric" {
+    let scrapes: Vec<Vec<u32>> = if run.is_metric() {
         (0..run.rows.div_ceil(SERIES))
             .map(|scrape| {
                 let mut order: Vec<u32> = (0..SERIES as u32).collect();
@@ -941,8 +952,13 @@ fn generate(run: &Run, threads: usize) -> Vec<Bytes> {
                     let index = chunk * part + i;
                     let mut rng = StdRng::seed_from_u64(index as u64);
                     let rows = index * run.batch..(index + 1) * run.batch;
-                    let rows = if run.data == "metric" {
-                        metric_rows(rows, scrapes, &mut rng)
+                    let rows = if run.is_metric() {
+                        metric_rows(
+                            rows,
+                            scrapes,
+                            (run.data == "skewed").then_some(run.batch),
+                            &mut rng,
+                        )
                     } else {
                         agent_rows(rows, (run.data == "english").then_some(words), &mut rng)
                     };
@@ -995,7 +1011,14 @@ fn row(values: Vec<Option<ValueData>>) -> Row {
     }
 }
 
-fn metric_rows(range: std::ops::Range<usize>, scrapes: &[Vec<u32>], rng: &mut StdRng) -> Rows {
+/// With `skewed_batch`, seven rows of a batch of that size go to regions 1 to 7, one to each, and
+/// the others to region 0.
+fn metric_rows(
+    range: std::ops::Range<usize>,
+    scrapes: &[Vec<u32>],
+    skewed_batch: Option<usize>,
+    rng: &mut StdRng,
+) -> Rows {
     let regions = ["us-east-1", "us-west-2", "eu-central-1", "ap-southeast-1"];
     let states = ["user", "system", "idle", "iowait", "irq"];
     let rows = range.map(|n| {
@@ -1003,7 +1026,10 @@ fn metric_rows(range: std::ops::Range<usize>, scrapes: &[Vec<u32>], rng: &mut St
         let hash = (series as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
         let source = format!(
             "{}-host-{series:05}.{}.service-{}.cpu_{}",
-            series % 8,
+            match skewed_batch {
+                None => series % 8,
+                Some(batch) => Some(n % batch).filter(|slot| *slot < 8).unwrap_or(0),
+            },
             regions[series % 4],
             hash % 40,
             states[(hash / 40 % 5) as usize]

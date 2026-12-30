@@ -163,6 +163,8 @@ pub(crate) struct RegionWriteCtx {
     /// lease.
     pub(crate) lease: Option<(MitoRegionRef, u64)>,
     _in_flight: CtxInFlight,
+    /// Bytes in flight of the region and of the engine.
+    load: (usize, usize),
 }
 
 impl RegionWriteCtx {
@@ -204,6 +206,7 @@ impl RegionWriteCtx {
             written_bytes,
             lease: None,
             _in_flight: CtxInFlight::new(),
+            load: (1, 1),
         }
     }
 
@@ -360,6 +363,10 @@ impl RegionWriteCtx {
             self.next_entry_id = current.last_entry_id + 1;
         }
         self.version = current.version;
+    }
+
+    pub(crate) fn set_load(&mut self, region_bytes: usize, engine_bytes: usize) {
+        self.load = (region_bytes, engine_bytes.max(1));
     }
 
     pub(crate) fn version(&self) -> &VersionRef {
@@ -603,9 +610,15 @@ impl RegionWriteCtx {
                 .iter()
                 .map(|(_, kvs)| kvs.num_rows())
                 .sum::<usize>();
-            let min_parts = merge
-                .min_parts
-                .div_ceil(CTXS_IN_FLIGHT.load(Ordering::Relaxed));
+            let min_parts = if merge.by_load {
+                let (region_bytes, engine_bytes) = self.load;
+                let min_parts = (merge.min_parts * region_bytes).div_ceil(engine_bytes);
+                min_parts.clamp(1, merge.min_parts)
+            } else {
+                merge
+                    .min_parts
+                    .div_ceil(CTXS_IN_FLIGHT.load(Ordering::Relaxed))
+            };
             let max_rows = merge.max_rows.min(num_rows / min_parts);
             let is_full = move |rows: usize, next: usize| rows + next > max_rows;
             let (notifiers, writes): (Vec<_>, Vec<_>) = mutations
@@ -788,6 +801,8 @@ struct MergePolicy {
     min_parts: usize,
     /// Whether mutations with a JSON2 column can share a part.
     json2: bool,
+    /// Whether the regions divide `min_parts` by the size of their writes in flight, not evenly.
+    by_load: bool,
 }
 
 /// Prototype only: number of [RegionWriteCtx]s that have not been dropped.
@@ -810,13 +825,14 @@ impl Drop for CtxInFlight {
 }
 
 impl MergePolicy {
-    /// Parses `<max rows>:<min parts>[:json2]`.
+    /// Parses `<max rows>:<min parts>[:json2][:load]`.
     fn parse(text: &str) -> MergePolicy {
         let fields = text.split(':').collect::<Vec<_>>();
         MergePolicy {
             max_rows: fields[0].parse().unwrap(),
             min_parts: fields[1].parse().unwrap(),
             json2: fields.contains(&"json2"),
+            by_load: fields.contains(&"load"),
         }
     }
 }
@@ -2545,6 +2561,7 @@ mod tests {
         max_rows: UNORDERED_COMPACT_THRESHOLD,
         min_parts: 1,
         json2: false,
+        by_load: false,
     };
 
     fn failed_writes(ctx: &RegionWriteCtx) -> Vec<bool> {

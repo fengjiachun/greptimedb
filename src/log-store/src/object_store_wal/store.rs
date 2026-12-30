@@ -1281,7 +1281,13 @@ impl LogStore for ObjectStoreLogStore {
     /// before a batch seals on size.
     fn max_append_bytes(&self) -> Option<usize> {
         let max_batch_bytes = self.config.max_batch_bytes.as_bytes();
-        if self.ack_mode == AckMode::Enqueued
+        // Prototype only: with the variable, a round is also split in the `enqueued` mode.
+        static SPLIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            let split = std::env::var("OSWAL_PROTO_SPLIT_ENQUEUED").is_ok_and(|v| v == "1");
+            info!("Prototype split of enqueued rounds: {split}");
+            split
+        });
+        if (self.ack_mode == AckMode::Enqueued && !*SPLIT)
             || max_batch_bytes > MAX_PENDING_APPEND_BYTES as u64 / 2
         {
             return None;
