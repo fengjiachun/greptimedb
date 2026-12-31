@@ -821,9 +821,10 @@ struct GroupSize {
 /// copied into one large part.
 const MAX_SHARED_BYTES: usize = 4 << 20;
 
-/// The most rows of the mutations that share a task in [RegionWriteCtx::write_mutations], so that a
-/// region with more rows still converts them in parallel.
-const MAX_MERGED_ROWS: usize = 256;
+/// The most rows of the mutations that share a task in [RegionWriteCtx::write_mutations], divided by
+/// the tasks that the region keeps. A region with much of the load gets smaller tasks, so that it
+/// converts more of them in parallel.
+const MAX_MERGED_ROWS: usize = 1024;
 
 /// The target for the conversion tasks of all regions with writes in flight, so that merging the
 /// mutations of a few small requests leaves some to convert in parallel. A region keeps at least its
@@ -872,8 +873,9 @@ fn group_writes(
 }
 
 /// Splits mutations among tasks by their size. A task gets one mutation, or adjacent ones that have
-/// at most [MAX_MERGED_ROWS] rows and [MAX_SHARED_BYTES] together. At least `min_tasks` tasks remain
-/// if there are as many mutations. Which mutations of a task share a part is up to [group_writes].
+/// at most [MAX_MERGED_ROWS] / `min_tasks` rows and [MAX_SHARED_BYTES] together. At least `min_tasks`
+/// tasks remain if there are as many mutations. Which mutations of a task share a part is up to
+/// [group_writes].
 fn split_mutations(
     mutations: Vec<KeyValues>,
     partitions: &TimePartitions,
@@ -884,7 +886,7 @@ fn split_mutations(
         let num_rows = mutations.iter().map(|kvs| kvs.num_rows()).sum::<usize>();
         // Each join leaves one task less.
         let max_joins = mutations.len() - min_tasks;
-        (max_joins, MAX_MERGED_ROWS.min(num_rows / min_tasks))
+        (max_joins, MAX_MERGED_ROWS.min(num_rows) / min_tasks)
     } else {
         (0, 0)
     };
@@ -2659,9 +2661,11 @@ mod tests {
             // The load is even among 2 or 8 regions.
             (1, 2, &[50; 4], 2),
             (1, 8, &[50; 4], 1),
-            (1, 8, &[250; 32], 32),
-            // 128 rows can join 128 others, but not 129.
-            (1, 8, &[128, 128, 129, 128], 3),
+            // The fewer tasks a region keeps, the more rows can share one.
+            (1, 2, &[250; 32], 16),
+            (1, 8, &[250; 32], 8),
+            // 512 rows can join 512 others, but not 513.
+            (1, 8, &[512, 512, 513, 512], 3),
             // The other regions have little load.
             (90, 97, &[50; 4], 4),
             (90, 97, &[15, 15, 15, 135], 4),
