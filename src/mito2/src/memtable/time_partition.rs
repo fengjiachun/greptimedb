@@ -349,6 +349,12 @@ impl TimePartitions {
         converter.convert()
     }
 
+    /// Benchmark only.
+    pub(crate) fn has_json2(&self) -> bool {
+        let mut columns = self.metadata.column_metadatas.iter();
+        columns.any(|column| column.column_schema.data_type.is_json2())
+    }
+
     /// Returns the start of the time partition that all rows of the mutation belong to, or `None`
     /// if there is no such partition.
     pub(crate) fn partition_of(&self, kvs: &KeyValues) -> Option<Timestamp> {

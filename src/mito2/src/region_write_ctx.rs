@@ -545,7 +545,7 @@ impl RegionWriteCtx {
         // Each result has the number of put rows that `push_mutation` has not counted.
         let results = common_runtime::spawn_blocking_global(move || {
             let mut results = Vec::with_capacity(writes.len());
-            for group in group_writes(writes, mutable.partitions(), MAX_SHARED_BYTES) {
+            for group in group_writes(writes, mutable.partitions(), max_shared_bytes()) {
                 match group {
                     Group::Mutations(group, _) => {
                         let written = write_group(mutable.partitions(), group);
@@ -771,7 +771,7 @@ fn write_groups(
         return write_group(partitions, mutations).collect();
     }
     let writes = mutations.into_iter().map(Write::Mutation);
-    let groups = group_writes(writes, partitions, MAX_SHARED_BYTES);
+    let groups = group_writes(writes, partitions, max_shared_bytes());
     let write = |group| match group {
         Group::Mutations(group, _) => write_group(partitions, group),
         Group::Bulk(_) => unreachable!("bulk writes are not among the mutations"),
@@ -826,6 +826,22 @@ const MAX_SHARED_BYTES: usize = 4 << 20;
 /// converts more of them in parallel.
 const MAX_MERGED_ROWS: usize = 1024;
 
+/// Benchmark only: with `MITO_BENCH_MAIN_LIMITS=1`, small writes share tasks and parts as on main
+/// before JSON2 columns and the limit on bytes.
+static MAIN_LIMITS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    let on = std::env::var("MITO_BENCH_MAIN_LIMITS").is_ok_and(|on| on == "1");
+    common_telemetry::info!("Benchmark switch, limits of main: {}", on);
+    on
+});
+
+fn can_share_parts(partitions: &TimePartitions) -> bool {
+    partitions.uses_bulk_parts() && !(*MAIN_LIMITS && partitions.has_json2())
+}
+
+fn max_shared_bytes() -> usize {
+    if *MAIN_LIMITS { 1 << 30 } else { MAX_SHARED_BYTES }
+}
+
 /// The target for the conversion tasks of all regions with writes in flight, so that merging the
 /// mutations of a few small requests leaves some to convert in parallel. A region keeps at least its
 /// share of the target, see [RegionWriteCtx::set_load], unless it has fewer mutations.
@@ -839,7 +855,7 @@ fn group_writes(
     partitions: &TimePartitions,
     max_shared_bytes: usize,
 ) -> impl Iterator<Item = Group> {
-    let can_share = partitions.uses_bulk_parts();
+    let can_share = can_share_parts(partitions);
     let to_group = move |write| match write {
         Write::Mutation(kvs) => {
             let num_rows = kvs.num_rows();
@@ -881,12 +897,17 @@ fn split_mutations(
     partitions: &TimePartitions,
     min_tasks: usize,
 ) -> impl Iterator<Item = SmallVec<[KeyValues; 1]>> {
-    let can_join = mutations.len() > min_tasks && partitions.uses_bulk_parts();
+    let can_join = mutations.len() > min_tasks && can_share_parts(partitions);
     let (mut max_joins, max_rows) = if can_join {
         let num_rows = mutations.iter().map(|kvs| kvs.num_rows()).sum::<usize>();
         // Each join leaves one task less.
         let max_joins = mutations.len() - min_tasks;
-        (max_joins, MAX_MERGED_ROWS.min(num_rows) / min_tasks)
+        let max_rows = if *MAIN_LIMITS {
+            256.min(num_rows / min_tasks)
+        } else {
+            MAX_MERGED_ROWS.min(num_rows) / min_tasks
+        };
+        (max_joins, max_rows)
     } else {
         (0, 0)
     };
@@ -903,7 +924,7 @@ fn split_mutations(
     let to_task = move |kvs: KeyValues| {
         let num_rows = kvs.num_rows();
         // This runs on the region worker, so don't go through the values of large mutations.
-        let is_small = num_rows <= max_rows;
+        let is_small = num_rows <= max_rows && !*MAIN_LIMITS;
         let num_bytes = is_small.then(|| kvs.mutation.encoded_len());
         (num_rows, num_bytes.unwrap_or_default(), smallvec![kvs])
     };
@@ -915,7 +936,7 @@ fn split_mutations(
 /// [group_writes].
 fn convert_groups(mutations: Vec<Write>, partitions: &TimePartitions) -> Vec<ConvertedPart> {
     let mut parts = Vec::with_capacity(mutations.len());
-    for group in group_writes(mutations, partitions, MAX_SHARED_BYTES) {
+    for group in group_writes(mutations, partitions, max_shared_bytes()) {
         let Group::Mutations(group, _) = group else {
             unreachable!("bulk writes are not converted ahead of the append");
         };
